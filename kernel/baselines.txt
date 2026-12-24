@@ -1,0 +1,12 @@
+# Validated tbstream module baselines - one line per kernel release.
+#
+#   <kernel release>  <thunderbolt srcversion>  <thunderbolt_stream srcversion>  <source tree>  <note>
+#
+# kernel/build-deploy.sh refuses to deploy a build whose srcversions do not
+# match the line for that kernel, and scripts/check-kernel-baseline.sh blocks
+# gufo-prod from starting on modules that are not recorded here. To adopt a
+# new baseline: build, gate on the pair (ours-gold hashes + canary), then add
+# the line here. srcversion is deterministic for a given source + kernel
+# headers, so a rebuild of the same tree must reproduce it exactly.
+7.3.0-070300rc3-generic  6F77780E77D3BE34282447A  BB7FD35F7EB4C5755E21F37  kernel/candidate-b  baseline-B; deployed 2026-10-05, gated 2026-12-24
+7.3.0-23-generic  711F27AFE80790DB22AF06C  E8D1A0896FCE8875B044AD0  kernel/port-7.3.7  baseline-B on Ubuntu 7.3.7; gated 2026-12-24

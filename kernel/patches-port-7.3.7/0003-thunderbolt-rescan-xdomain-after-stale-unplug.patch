@@ -1,0 +1,29 @@
+# baseline-B (kernel/candidate-b) ported onto Ubuntu 7.3.7, file: drivers/thunderbolt/tb.c
+# three-way merge: ours = kernel/candidate-b/tb.c, base = vanilla 7.3.0-rc3, theirs = 7.3.7
+# (kernel/port.sh). Validated 2026-12-24 on both hosts: ours-gold hashes + canary FAST ~2235 tok/s.
+# See kernel/README.md.
+--- a/drivers/thunderbolt/tb.c
++++ b/drivers/thunderbolt/tb.c
+@@ -2536,6 +2536,22 @@
+ 			__tb_disconnect_xdomain_paths(tb, xd, -1, -1, -1, -1);
+ 			tb_xdomain_put(xd);
+ 			tb_port_unconfigure_xdomain(port);
++			/*
++			 * Fast replug: the stale unplug event can be
++			 * processed after the new plug event (inversion),
++			 * leaving the link up with the XDomain removed and
++			 * no further scan scheduled. If the link is still
++			 * connected, rescan now to recreate the XDomain;
++			 * otherwise queue a synthetic plug event to catch
++			 * a cable returning within the window.
++			 */
++			if (tb_wait_for_port(port, false) > 0) {
++				tb_port_dbg(port,
++					    "link still up after xdomain unplug, rescanning\n");
++				tb_scan_port(port);
++			} else {
++				tb_queue_hotplug(tb, ev->route, ev->port, false);
++			}
+ 		} else if (tb_port_is_dpout(port) || tb_port_is_dpin(port)) {
+ 			tb_dp_resource_unavailable(tb, port, "adapter unplug");
+ 		} else if (!port->port) {

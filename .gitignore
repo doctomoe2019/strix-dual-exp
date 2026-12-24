@@ -18,3 +18,5 @@ modules.order
 scripts/__pycache__/
 # built tokenizer helper (cpp source is tracked)
 scripts/ple-native-tokenize
+# local kernel port trees (reproducible from kernel/patches-port-*/; see kernel/README.md)
+kernel/port-*/
