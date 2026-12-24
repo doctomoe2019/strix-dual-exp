@@ -4174,3 +4174,196 @@ thunderbolt_stream E8D1A0896FCE8875B044AD0).
   user's decision. MACs/UUIDs: none were ever in the file.
 - Resolves the two "still open" items of the 17:45 entry (push held; AGENTS.md
   row). Kernel persistence landed as a26c1a7; this change is the commit after.
+
+## 2026-12-24 18:15 — INCIDENT: a build beside prod wedged tbstream (self-inflicted); rule added
+
+- 17:46-18:17 the stock build of gufo-org main ran on strix1 at 12 cores while
+  prod served. I had put a runtime memory guard on nix-daemon.service, but
+  nix builds run in the CALLER'S session cgroup here (user.slice/.../session-N),
+  so the build was unbounded. Memory was NOT exhausted (28.8 GiB free at the
+  failure).
+- 18:12:28 client request r52 (~41k-token prompt) entered its first prefill
+  boundary and both ranks waited on each other until the ~3 min exchange
+  timeout: rank1 "overlapped exchange write failed: tbstream write timed out",
+  rank0 "overlapped exchange arrival failed: tbstream all-reduce timed out".
+  Two similar requests (r48, r49) had been served normally minutes earlier in
+  the same build. Kernel log during the build: mmput_async_fn hogged CPU
+  (>10 ms) twice; at teardown 18:15:45 thunderbolt config-space read timeouts
+  and two hop-deactivation failures.
+- Effect: r52 failed after 181 s (stream_error), its retry r55 got a 500;
+  guardian restarted the pair (rank0 exit=1 at 18:15:46, cycle accepted
+  18:17:05, canary 2157 tok/s). Outage ~1.6 min. Build stopped at step 652/659
+  (nothing saved). Evidence: evidence/serve-guardian/20261224-173244/
+  crash-20261224-181545.
+- NOT proven: that the build caused the wedge (correlation only). The wedge
+  itself is the known class (see the October entries).
+- RULE (user then allowed pausing prod for tests): no compile or other heavy
+  load on a prod host while it serves. Builds and GPU tests run in a window
+  with prod parked and restored with a verified /ready. A cgroup limit must be
+  placed on the scope the build actually runs in; check /proc/<pid>/cgroup of
+  a builder first.
+
+## 2026-12-24 21:22-21:46 — FIRST TEST of the main-line candidate: gufo-org main + USB4 stream transport
+
+### What was built
+- Upstream of record is gufo-org/gufo (neuhaus/gufo is its dev fork, 269
+  commits behind). main 3855184c = 0.44.0 + 170 commits. Official TP=2 is
+  RDMA-only (donnerkeule); gufo-org/gufo#2032 (open, unreviewed, stale,
+  probe/bench only) adds a /dev/tbstream* communicator that is in part our own
+  code (41 of its 286 substantive lines are byte-identical to our tbstream.cpp).
+- None of our fork's 95 line commits are in main. What the fork carried and
+  what main has: TP2 kernels -> main's own; chunked HTTP + 100-continue ->
+  already upstream's code; cprime chunked disk cache -> main's GUFOMNF2
+  chunked manifests + TP peer store (same design); PLE native BF16 -> BF16 is
+  an accepted PLE table type; vision on a pair -> images mirrored to the peer.
+  Gone on main: --draft-vocab, --cache-disk-format, --tp-control-token,
+  --prefill-chunk (deprecated).
+- /root/gufo-main: clean clone of gufo-org/gufo at 3855184c, branch
+  prod/tbstream-on-main, push URL disabled. /root/gufo (the fork) is frozen
+  untouched at 463e742a.
+- The thin patch (30 files, +2591/-24, STAGED, not committed, nothing pushed):
+  OS leaf src/platform/os/usb4_stream.{hpp,_linux,_windows.cpp}; communicator
+  src/runtime/distributed/usb4_stream_communicator.{hpp,cpp} (PR #2032 rebased
+  onto runtime/distributed: namespace + include paths only); serve wiring
+  `--usb4-stream PATH` (CLI text.rs + cli.h, serve_request.cpp,
+  TextServeConfig, GufoTextLaunch + ffi.rs, TpOptions check, TpServeOptions,
+  TpPair, CreatePairCommunicator); tests (leaf CPU test, GPU loopback
+  communicator test, scenario cases, Rust tests); bench `--usb4-stream`;
+  docs/two-machines/README.md. Upstream's static gates pass on it: clang-format,
+  rustfmt (pinned 1.100.1), check-docs, check-source-layout,
+  check-runtime-libraries, check-dependencies, check-devlab-rules,
+  check-extension-api (experimental roots need no record).
+- Build: `nix build .#release --cores 30 --max-jobs 1 --accept-flake-config`
+  with prod parked compiled FIRST TIME in 5.5 min ->
+  /nix/store/igyqzs6cg7pkmj2r7krnsvag82j4nm4f-gufo-0.44.0 ("0.44.0
+  (3855184-dirty)"). Same ROCm closure as prod's binary. Closure copied to
+  strix2 with `nix copy`.
+
+### Window (prod parked 21:22:53, restored and verified 21:45:51; 23 min)
+- scripts/probe-pair-main.sh (park/restore/start/stop; modeled on the A/B
+  driver; launches with prlimit --memlock=unlimited; token file
+  /root/gufo-main-tp.token mode 0600 on both hosts; cache dir
+  /root/gufo-cache-main on each rank, never prod's).
+- Pair ready in 99 s (first start), 66 s (restart). Log:
+  `tp_communicator rank=0 usb4_stream=/dev/tbstream0 windows=host
+  window_bytes=50331648`; `tp_paired transport=tcp` (control over tbnet).
+  The 102 GB BF16 PLE table loads as a non-resident NVMe n-gram table.
+- Zero [ERROR] lines on either rank. One [WARN]: main ignores
+  --cache-disk-staging-bytes (staging_capacity 8 MiB).
+- Smoke (scripts/main-probe-smoke.py): 7/7 candidate, 7/7 ours, same answers:
+  sanity 391, tool call calculate({"expression":"144 * 12"}), usage, image
+  "Red", JSON schema, /v1/messages "pong", chunked upload + 100-continue "42".
+- GOLD HASHES REPRODUCED on the main-line pair: r1-0 6010c139b52f76b7, r1-1
+  9a2cafecc3673bf0, r2-0 1785d6b547a6aeb9 (byte-identical to prod's golds).
+- Disk-cache acceptance (scripts/main-probe-cache.py) 4/4: 57,684-token
+  session cold 26,977 ms; after BOTH ranks restarted: same answer, 57,676 of
+  57,684 tokens from disk, 1,353 ms; follow-up turn continues it. Rank 0
+  `v2/` (36,047 files, 4.7 GB) and rank 1 `tp2-peer/` (15,800 files, 4.4 GB)
+  both written. => cprime's job is done by main's own disk tier; nothing to
+  port for this bar.
+
+### Performance (identical request bodies via scripts/perf-battery-common.py;
+ours = 25d9dc64 on idle prod, measured the same evening)
+- Canary prefill 8.2k: ours 2,177-2,238 | candidate 1,971-1,974 tok/s (-10%).
+- Prefill 10.5k list, cold: 1,932 | 1,980 tok/s. ~48k soup (p1), cold:
+  2,010/2,109 | 2,259/2,229 tok/s (+8-12%). 57.7k soup: - | 2,138 tok/s.
+- Decode d1 median cold/warm: 49.3/49.5 | 70.2/72.6 tok/s (+42-47%).
+  r1-0 768 tokens: 101 | 141 tok/s. r2 verbatim copy 512 tokens: 126-131 | 234.
+- Wall r2-0 cold-vs-cold: 9.55 s | 7.66 s. NOTE: prod's r1/r2 gates run warm
+  (prompt_n 0-7) - compare like with like.
+- Our fork renders reasoning_effort:"none" differently from
+  thinking.type:disabled (r2-0 text differs by 45 chars); the candidate matches
+  the gold spelling.
+- Load 94.5 s cold / 66 s warm (ours ~60 s). Rank 0 rss ~0.8-1.0 GiB, host
+  available 49-56 GiB.
+- Full table: evidence/main-probe/SUMMARY.md; runs in
+  evidence/upstream-prefill-sync/01-perf-main-a-*.jsonl and
+  01-perf-ours-clean-*.jsonl.
+
+### Open
+- No unit tests run yet (GPU loopback communicator test, scenario golden, Rust
+  tests, leaf CPU test): they need a test build -> next parked window.
+- No soak under real agent load; no failure drill (rank loss, link wedge).
+- 8k canary gap (-10%) unexplained; upstream's own published pair prefill is
+  the same ~2,000 tok/s class, and the same transport carried 2,259 tok/s at
+  48k, so it looks like short-prompt engine behaviour. Candidate passes the
+  1700 gate with a 16% margin (ours 31%).
+- Commit/push of the patch, carrying it as a patch series here, AGENTS.md
+  (upstream of record = gufo-org; fork frozen), and any cutover: awaiting the
+  user.
+- Left in place for the next window: /root/gufo-main (patch staged,
+  result-main), the candidate closure on both stores, /root/gufo-cache-main on
+  both hosts, /root/gufo-main-tp.token (0600) on both hosts.
+
+## 2026-12-24 22:10-22:17 — PRODUCTION MOVED TO THE MAIN-LINE BUILD (user decision); stale cache cleared
+
+### What production runs now
+- Binary: /nix/store/igyqzs6cg7pkmj2r7krnsvag82j4nm4f-gufo-0.44.0 ("gufo version
+  0.44.0 (3855184-dirty)") on both stores: the artifact tested at 21:22-21:46,
+  not rebuilt. Sources: gufo-org main 3855184c plus the local commits 18854a8d,
+  7fc401a4, 37c1aa60 on prod/tbstream-on-main in /root/gufo-main (local only;
+  the remote's push URL is disabled). Carried here as gufo/main-line/0001-0003
+  with a README (base, artifact, how to move to a newer main).
+- Unit: drop-in /etc/systemd/system/gufo-prod.service.d/45-main-line.conf
+  overrides SERVE_BIN and SERVE_CACHE_DISK=/root/gufo-cache-main, empties
+  SERVE_PREFILL_CHUNK / SERVE_DRAFT_VOCAB / SERVE_CACHE_DISK_STAGING_BYTES
+  (no such options on main) and sets ExecStart=scripts/serve-guardian-main.sh
+  (mirrored to strix2). Every other drop-in is unchanged; 40-cprime-cache now
+  only supplies the byte budgets (RAM 32 GiB, disk 256 GiB).
+- serve-guardian-main.sh: the guardian's cycle unchanged, main's command line:
+  rank 0 `serve --host 0.0.0.0 --port 15003 llm ... --tp-rank 0 --tp-bind
+  10.55.0.1:18515`; rank 1 `serve llm ... --tp-rank 1 --tp-peer
+  10.55.0.1:18515`; both `--tp-world-size 2 --tp-token-file /run/gufo-prod/
+  tp.token --usb4-stream /dev/tbstream0` with the model, MTP, --mmproj,
+  context 262144 and 4 sessions. A fresh 32-byte token file per cycle, mode
+  0600 on both hosts, in /run (memory), removed when the guardian exits. Each
+  rank starts under prlimit --memlock=unlimited.
+- Logs: tp_paired transport=tcp (control over tbnet); tp_communicator
+  usb4_stream=/dev/tbstream0 windows=host window_bytes=50331648. Kernel,
+  modules and the baseline guard (70-baseline-guard.conf) unchanged.
+
+### Timeline
+- 22:10:43 idle; gufo-prod stopped; the fork's ranks gone on both hosts,
+  verified by /proc/<pid>/exe (a pgrep on the command line counts its own
+  probe shells: 2 here, 1 there).
+- 22:12:00 started on the new unit; 22:14:29 cycle 1 accepted, canary 1980.8
+  tok/s. Outage 3 m 46 s. Model load 130 s (page cache partly evicted).
+- On production: smoke 7/7 (evidence/main-probe/smoke-prod); canary
+  1971-1975 tok/s; gold hashes reproduced - r1-0 6010c139b52f76b7 (5.56 s),
+  r1-1 9a2cafecc3673bf0 (2.55 s), r2-0 1785d6b547a6aeb9 (3.21 s; its prompt
+  was already in gufo-cache-main from the test window).
+- 22:15 STALE CACHE CLEARED (user request): the fork's
+  /root/gufo-cache-cprime-v19 on BOTH hosts, 256 GiB in 345 files each, zero
+  open handles; contents deleted at idle I/O priority in 1-3 s, the
+  directories kept (empty). Free space: strix1 887G -> 1.2T, strix2 964G ->
+  1.2T. The fork therefore starts with a cold cache on a rollback.
+- 22:15:54-22:17:19 RECOVERY DRILL: SIGKILL on rank 1 -> rank 0 logged
+  "tp_pair_lost action=exit reason=TP bulk connection lost: TP peer closed
+  the connection" and exited (exit=1) within 2 s -> guardian kept
+  crash-20261224-221558, restarted the pair, cycle accepted 84 s after the
+  kill (canary 1980.8 tok/s).
+- Probe leftovers removed: /root/gufo-main-tp.token on both hosts.
+
+### Rollback
+rm /etc/systemd/system/gufo-prod.service.d/45-main-line.conf; systemctl
+daemon-reload; systemctl restart gufo-prod. The fork's binary
+/root/newbin/gufo (25d9dc64) and serve-guardian.sh are untouched; its cache
+is cold, so the first requests re-prefill.
+
+### What changed for clients
+- 8k prefill about -10% (the 1700 gate now passes with a 16% margin, was 31%);
+  decode +40-80%; long-prompt prefill +8-12% (table: evidence/main-probe/
+  SUMMARY.md).
+- Load 66-130 s; recovery after a lost rank 84 s.
+- "Thinking off" on main is reasoning_effort:"none" or
+  chat_template_kwargs.enable_thinking:false (thinking.type belongs to its
+  Responses API there). --cache-disk-staging-bytes has no effect on main.
+
+### Open
+- The patch's unit tests are still not run (GPU loopback communicator test,
+  scenario golden, Rust tests, leaf CPU test): they need a test build in a
+  parked window.
+- Production is the soak: watch evidence/serve-guardian.log for "rank0
+  exited", SLOW cycles and tbstream wedges. The first build-induced wedge of
+  18:15 is unexplained; main's shorter exchange path has not yet met that
+  load. The 8k prefill gap is unexplained too.
