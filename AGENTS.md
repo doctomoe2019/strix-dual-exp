@@ -11,16 +11,17 @@ everything else about this work stays private: the private-server origin
 (recorded in each host's local git config), the machines and the evidence
 trees. The operational handover (`HANDOVER-TBSTREAM.md`) is tracked and
 published with the repo — the scan rule below says what it must still never
-contain. The gufo upstream
-(github.com/neuhaus/gufo) and the Linux kernel sources are **read-only
-upstreams** we build on; we never publish to them.
+contain. The gufo upstream (github.com/gufo-org/gufo, of which
+github.com/neuhaus/gufo is the dev fork) and the Linux kernel sources are
+**read-only upstreams** we build on; we never publish to them.
 
 ## Repositories and remotes
 
 | Tree | Remote(s) | Role |
 | --- | --- | --- |
-| `/root/strix-dual-exp` (this repo) | `origin`: the private git server (upstream of record, endpoint in local git config only — never write it into tracked files) **and** the public GitHub mirror `git@github.com:doctomoe2019/strix-dual-exp.git` | Experiment repo: docs, kernel patches, the operational handover, gufo WIP patch. A single `git push` updates both destinations. |
-| `/root/gufo` (branch `feat/tp2-tbstream`) | `origin` = `https://github.com/neuhaus/gufo` — **NEVER PUSH. No credentials exist by design.** | Gufo work stays on the local branch. It is shared only as the sanitized patch `gufo/0001-feat-tp2-tbstream-wip.patch` in this repo (diff vs the `feat/tp2-rdma` base `2833856`), regenerated after every gufo commit. |
+| `/root/strix-dual-exp` (this repo) | `origin`: the private git server (upstream of record, endpoint in local git config only — never write it into tracked files) **and** the public GitHub mirror `git@github.com:doctomoe2019/strix-dual-exp.git` | Experiment repo: docs, kernel patches, the operational handover, the gufo patch series. A single `git push` updates both destinations. |
+| `/root/gufo-main` (branch `prod/tbstream-on-main`) | `upstream` = `https://github.com/gufo-org/gufo`, fetch-only (its push URL is disabled) — **NEVER PUSH.** | The main-line server: gufo-org `main` plus the USB4 stream transport (`--usb4-stream`), the source of production's binary. Local commits only. They are shared as the series `gufo/main-line/*.patch` (base and built artifact in its README), regenerated after every commit on that branch. Build and test only with production parked, never beside it. |
+| `/root/gufo` (the fork, `463e742a` on `merge/upstream-main-2026-11-04`) | `origin` = `https://github.com/neuhaus/gufo` — **NEVER PUSH.** | **Frozen 2026-12-24**: kept for history and rollback's binary (`/root/newbin/gufo`); do not build from it. Its final state is the patch `gufo/0001-feat-tp2-tbstream-wip.patch` (diff vs the `feat/tp2-rdma` base `2833856`), no longer regenerated. |
 | Kernel module sources (`kernel/candidate-b`, `kernel/patches-port-7.3.7`, `kernel/port-7.3.7`) | none | `candidate-b` is the deployed baseline-B source of truth; port deltas are tracked as `kernel/patches-port-*` (the `kernel/port-*` build trees and the vanilla/distro source trees are local, read-only merge bases). `kernel/build-tree` and `kernel/patches/` are an abandoned generation — never deploy. Deploy only via `kernel/build-deploy.sh`, which validates against `kernel/baselines.txt`; see `kernel/README.md`. Never push to any Linux upstream. |
 
 ## Push policy
@@ -57,16 +58,19 @@ upstreams** we build on; we never publish to them.
 
 - Conventional Commits, single-line messages; match the existing log style
   of the repository being committed to.
-- Commit identity in both repos: `doctomoe <doctomoe@localhost>`
+- Commit identity in every repo: `doctomoe <doctomoe@localhost>`
   (set repo-locally; do not touch global config).
 - Commit only when the user asks (gufo) or to close out a completed
   experiment phase with its records (this repo). Never commit secrets,
   raw evidence logs, or probe binaries.
-- After any gufo commit: regenerate `gufo/0001-feat-tp2-tbstream-wip.patch`
-  (`git -C /root/gufo diff 2833856874ee75bde8252b6a7f6b9ae0b00a3012..HEAD`),
-  secret-scan it, commit the regenerated patch here, then push.
-- The deployed serve binaries (`/root/newbin/gufo`) and the pinned kernel
-  with its tbstream module baseline are operational state, not git content;
+- After any commit in `/root/gufo-main`: regenerate the series
+  (`git -C /root/gufo-main format-patch -q <base>..HEAD -o gufo/main-line`),
+  update the base and the built artifact in `gufo/main-line/README.md`,
+  secret-scan it, commit it here, then push. Never push that branch.
+- The deployed serve binary (production's nix store output, named by
+  `gufo-prod.service.d/45-main-line.conf`; the fork's `/root/newbin/gufo` is
+  kept for rollback) and the pinned kernel with its tbstream module baseline
+  are operational state, not git content;
   their hashes are recorded in `HANDOVER-TBSTREAM.md` (tracked in this repo;
   `/root/HANDOVER-TBSTREAM.md` is a symlink to it, so there is one copy —
   commit it with the phase's records).
