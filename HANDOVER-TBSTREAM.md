@@ -1376,8 +1376,8 @@ probe-pair-tb.sh 30 s remote cap; strace-cycle.sh).
 
 ## 2026-10-04 (15:15): repo live, /root decluttered, quarantine-wq build validated
 
-- **Repo**: /root/strix-dual-exp (git, remote ssh://git@10.8.0.4:2222/
-  doctomoe/strix-dual-exp.git, branch main, pushed, secret-audited:
+- **Repo**: /root/strix-dual-exp (git, remote = the private git server,
+  endpoint in the local git config only; branch main, pushed, secret-audited:
   zero hostnames/LAN-IPs/UUIDs/MACs in tracked content; evidence/ and
   scripts/env.sh gitignored). Contains: 3 kernel patches vs vanilla
   7.3-rc3 (regenerated from final tree), full build-tree, sanitized
@@ -3879,3 +3879,298 @@ repairing them surfaced pre-existing rot (NOT cache-related):
 - Decode throughput work (52-74 tok/s) and the deferred `kPrefillChunk`
   16384 experiment remain the next performance items; vision adds ~1 s to
   first-image loads only.
+
+## 2026-12-24 16:05 — apt/kernel update window: 7.3.0-23 evaluated and reverted to rc3; VPN/LAN incident; prod restored (2203 tps)
+
+### What was asked and what shipped
+- User asked: latest apt packages on strix1+strix2, kernel >= 7.3.
+- apt: BOTH hosts fully upgraded (47/35 pkgs incl. linux-firmware). Done, kept.
+- Kernel 7.3.0-23.23~26.04.1 (resolute-updates, linux-generic-hwe-26.04-edge,
+  signed) INSTALLED and booted on both hosts. Distro kernel that ships
+  thunderbolt_stream UPSTREAM for the first time (rc3 era needed our
+  out-of-tree build).
+- OUTCOME: content-correct on 7.3.0-23 (r1-0 6010c139, r1-1 9a2cafec, r2
+  1785d6b547a6aeb9 all ours-gold MATCH) but tbstream prefill throughput
+  collapsed ~7x (canary 319 tps vs 2180 known-good; cache-hit prompts normal,
+  so compute was fine - pure transport-path regression on strix2's new stack).
+  REVERTED both hosts to the rc3 boot (grub hard-pinned; still satisfies the
+  >= 7.3 ask). rc3 state verified: r1 golds + canary FAST 2202.8 tps, /ready
+  200, rank1 healthy. The 7.3.0-23 packages STAY INSTALLED on both hosts as
+  the experiment artifact.
+
+### 7.3.0-23 work that succeeded (reusable next attempt)
+- Rebased our patched thunderbolt modules onto the DISTRO 7.3.0 source
+  (/root/kernel-src-7.3.0-ubuntu/linux-hwe-7.3-7.3.0, fetched via
+  `apt-get source linux-hwe-7.3` after enabling deb-src temporarily):
+  3-way merge per file (base=vanilla 7.3.0-rc3 from /root/kernel-src-7.3rc3,
+  ours=kernel/build-tree, theirs=upstream final) in
+  kernel/build-tree-7.3.0-23 (untracked local tree). tb.c + stream.c merged
+  clean; xdomain.c 1 conflict (upstream removed the keep-alive re-probe; we
+  kept OUR side - it IS the self-heal). Rebuilt modules are
+  CRC-compatible with distro thunderbolt_net (srcversions D054513D /
+  C6126FF0), deploy as .ko.zst + depmod + update-initramfs -u -k.
+- NOTE: kernel/patches/0002+0003 are STALE (build-tree carries more: the
+  patches do not reproduce build-tree for xdomain.c/stream.c). build-tree is
+  the canonical site delta. Worth re-exporting patches from build-tree.
+- Deployed-with-our-rc3-era-rebuild got thunderbolt_net "disagrees about
+  version of symbol" - the rebase above is the fix. Keep this recipe.
+
+### The 7.3.0-23 prefill regression (open, scoped follow-up)
+- Ruled out: busy_poll/coalesce/hopid/ring/throttling attrs (identical both
+  sides), CPU governor/EPP (identical), kernel cmdline (iommu=pt, ttm limits
+  identical across entries), GPU clocks (2900 MHz pinned), upstream stream.c
+  drift (2 benign hunks), upstream tb.c drift (DP-tunnel/PCIe-rescan only).
+- Facts: mixed pair (strix1 rc3 + strix2 7.3.0-23) shows it; full-prefill
+  prompts ~7x slow, cache-hit prompts normal; golds match. Suspects left:
+  distro tb.c/nhi path setup vs our small-frame protocol, DMA/IOMMU path on
+  the distro kernel, thunderbolt_net/xdomain BW negotiation. Next step:
+  raw tbstream bw probe (scripts/probe-pair-tb.sh A7; historical ~120 MB/s)
+  on a 7.3.0-23 pair to confirm transport-level vs framing-level.
+- Rollback artifacts: rc3 boot entries remain on both hosts; 7.3.0-23 trees
+  carry the rebased modules; revert = grub-set-default + reboot.
+
+### Incident during the window (site infra, NOT the hosts)
+- strix2's LAN gateway 192.168.68.1 went DEAD at 14:27:37 ("DHCP lease lost"
+  90 s after its boot; static-ip test: gateway 100% loss). OpenVPN on strix2
+  cannot connect (the VPN hub is unreachable without it), so ssh root@strix2
+  (10.8.0.11) is DOWN until the router returns. strix1's own VPN (10.8.0.9)
+  is fine.
+- WORKAROUND (in place): scripts/env.sh (gitignored) HOST_B=10.55.0.2 -
+  guardian launches rank1 over the tbnet link instead of the VPN (rank1's
+  --tp-bootstrap-host was already 10.55.0.1). Stream + tbnet proven healthy
+  (ping 0.09 ms, ssh via 10.55.0.2 works). REVERT HOST_B to "strix2" when
+  the gateway returns. strix2 also holds a temporary static
+  192.168.68.106/24 + default route on enp97s0 (harmless; netplan dhcp4 will
+  re-own it when DHCP answers).
+- Post-reboot stream bringup lesson (twice confirmed): a single-side
+  re-bringup after a peer reboot leaves the OTHER side's configfs entry
+  stale (open -> ENXIO) even though the attaching side says ATTACHED-OK.
+  Recovery that works: stop prod, rmdir ALL
+  /sys/kernel/config/thunderbolt/stream/*/gufo on BOTH hosts, rm stale
+  /dev/tbstream0 on the stale side, bringup 1 then bringup 0. This is now
+  baked into /root/kernrevert-postboot.sh (peer-side heal step).
+
+### Operational state at close
+- prod: /ready 200, rank1 on strix2 via tbnet ssh, r1 golds + canary FAST
+  2203 tps (01-perf-kernrevert.jsonl in evidence/).
+- strix1: rc3 (pinned), apt current, kernrevert/kernupdate postboot units
+  disabled+markers present (/root/kernrevert-postboot.done,
+  /root/kernupdate-postboot.done). Logs: evidence/postboot-kernrevert-*.log,
+  evidence/postboot-kernupdate-*.log.
+- strix2: rc3 (pinned), apt current, 7.3.0-23 installed; WAN down (router);
+  reachable ONLY via tbnet 10.55.0.2 until the gateway returns.
+- /root/kernupdate-postboot.sh + /root/kernrevert-postboot.sh: reusable
+  self-disabling post-boot restore+gate units (pattern follows the site's
+  postboot-validate.service).
+- The earlier 7.3.0-23 gate evidence: evidence/upstream-prefill-sync/
+  01-perf-kernupdate.jsonl (golds match, canary 319 tps) - the regression
+  record. Reverted-stack: 01-perf-kernrevert.jsonl.
+- Nothing committed or pushed for this window (no tracked-file changes;
+  handover stays local per AGENTS.md).
+
+### 2026-12-24 16:15 — RESOLVED: strix2 LAN gateway incident
+- Root cause: strix2's r8169 link WEDGED after boot (carrier up, lease got
+  acquired 14:26:08, "DHCP lease lost" 14:27:37, gateway ARP INCOMPLETE,
+  ethtool link-partner degenerating to 10baseT-only advertisement). Router
+  was NEVER down - strix1 (same 192.168.68.0/24) reached 192.168.68.1 the
+  whole time.
+- Fix: `ip link set enp97s0 down/up` + `networkctl reconfigure enp97s0` -
+  link retrained, DHCP re-acquired the same .106 lease, gateway reachable,
+  openvpn-client@strix2 restarted -> Initialization Sequence Completed,
+  ssh root@strix2 (10.8.0.11) works again. My temporary static addr was
+  flushed by the reconfigure (single dynamic address remains).
+- Workarounds reverted: env.sh HOST_B back to "strix2" (VPN launch channel).
+  The RUNNING guardian keeps its in-memory tbnet channel until the next
+  restart - harmless, both paths verified.
+- If it recurs (r8169 link wedge post-boot): same fix; if frequent, check
+  cable/switch port - carrier-only-10baseT advertisement is the tell.
+- Final state: prod /ready 200, streams open both ends, r1 golds + canary
+  FAST 2203 tps (01-perf-kernrevert.jsonl). No commits/pushes (nothing
+  tracked changed; handover stays local per AGENTS.md).
+
+## 2026-12-24 17:20 — VERDICT: the "7.3.0-23 regression" was MY MODULE BUILD, not the kernel. 7.3.0-23 + faithful port of baseline-B = full speed.
+
+### Correction of the 16:05 entry (read this first)
+- The 16:05 entry blamed the distro kernel stack ("transport-path regression
+  on strix2's new stack"). WRONG on two counts: (1) during the slow gates
+  BOTH hosts were on 7.3.0-23, not a mixed pair; (2) the real cause is that
+  the modules I ported came from kernel/build-tree - the ABANDONED
+  TX-coalescer generation - not from kernel/candidate-b, the DEPLOYED
+  baseline-B source.
+- Evidence: candidate-b/thunderbolt_stream.ko srcversion BB7FD35F == the
+  deployed rc3 module. candidate-b vs build-tree: tb.c and xdomain.c
+  identical, but stream.c differs by 487 lines (candidate-b = westeri-next
+  stream.c wholesale: RX polling, busy-poll lock fix, CLOSE/EPIPE handling)
+  and candidate-b ALSO carries a 29-line nhi.c delta (backports of upstream
+  4d84caebab18 "push next descriptor when a slot frees under
+  RING_FLAG_NO_INTERRUPT" and de9d89b40861 tb_ring_poll_pending) that I did
+  not port at all. My wrong build = old stream.c + coalescer + stock nhi.c.
+  Mechanism fits the symptom exactly: without the busy-poll TX enqueue fix,
+  bulk TX stalls and recovers (prefill ~7x slow) while latency-bound decode
+  exchanges are unaffected; output stays correct (golds matched).
+- kernel/patches/0002+0003 are NOT "stale vs build-tree" in a meaningful
+  sense: they represent the abandoned generation. The deployed generation is
+  recorded ONLY as full sources: kernel/candidate-b (git e7450cf, 24267ce).
+
+### The faithful port (what is deployed on the 7.3.0-23 trees now)
+- Tree: /root/strix-dual-exp/kernel/port-7.3.7 (untracked local build tree).
+  Recipe: copy Ubuntu 7.3.7 drivers/thunderbolt (source pkg linux-hwe-7.3;
+  NOTE the "7.3.0-23" binary package is stable 7.3.7), then per file
+  3-way merge ours=kernel/candidate-b/<f> base=vanilla-7.3.0-rc3/<f>
+  theirs=7.3.7/<f> for nhi.c, stream.c, tb.c, xdomain.c (nhi.c + stream.c
+  merged clean; tb.c/xdomain.c reuse the earlier merged files). Build
+  M=<tree> against linux-headers-7.3.0-23-generic, deploy as .ko.zst over
+  the stock files in
+  /lib/modules/7.3.0-23-generic/kernel/drivers/thunderbolt/, depmod -a
+  7.3.0-23-generic, update-initramfs -u -k 7.3.0-23-generic, BOTH hosts.
+- Validation of the build: thunderbolt_stream.ko function-symbol set
+  IDENTICAL to candidate-b/thunderbolt_stream.ko; thunderbolt.ko differs
+  only by upstream drift (nhi_reset_interface removed, tb_pci_rescan_work_fn
+  added); tb_ring_poll_pending exported; zero coalescer symbols.
+- Deployed srcversions: thunderbolt 711F27AFE80790DB22AF06C,
+  thunderbolt_stream E8D1A0896FCE8875B044AD0 (both hosts).
+- WHY the 7.3.7 base matters: building the site sources on rc3-era headers
+  exports pre-7.3.7 symbol CRCs (nhi.h changed: reset_interface op removed,
+  PCI ids moved) -> distro thunderbolt_net refuses ("disagrees about version
+  of symbol tb_ring_*"). Always build on the target kernel's own source dir.
+
+### Gates on 7.3.0-23 + faithful port (both hosts, 17:07-17:12)
+- postboot: service dir first try, dual bringup ATTACHED-OK both sides,
+  prod /ready 200 in ~60 s, guardian cycle 1 ACCEPTED.
+- canary FAST 2237.8 / 2235.3 / 2234.8 tps (vs 319 with the wrong module;
+  ~2200 on rc3). Steady-state golds (01-perf-kerntest2.jsonl): r1-0
+  6010c139b52f76b7 7.4 s, r1-1 9a2cafecc3673bf0 7.8 s, r2-0
+  1785d6b547a6aeb9 4.7 s - equal or faster than rc3. (First-run r1-0 13.3 s
+  = overlap with the guardian's own judging cycle; ignore.)
+- Kernel side is clean, for the record: config diff rc3-mainline vs distro =
+  51 lines, none in IOMMU/DMA/USB4/sched/mitigations; ring.c and path.c
+  unchanged rc3->7.3.7.
+
+### State at close (LIMBO - needs a decision, safe either way)
+- BOTH hosts are RUNNING 7.3.0-23 + faithful port, fully gated.
+- GRUB: GRUB_DEFAULT=saved with saved_entry = rc3 on both hosts -> an
+  unplanned reboot lands on rc3 + baseline-B (also verified good today).
+  Nothing is pinned to 7.3.0-23 yet. Decide: stay (pin 7.3.0-23) or go back
+  (reboot both into rc3).
+- If STAYING on the distro track: every linux-modules-7.3.0-2x package
+  update OVERWRITES our .ko.zst files with stock modules (self-consistent
+  but WITHOUT baseline-B's wedge/heal fixes and hop rotation). A re-deploy
+  hook (apt DPkg::Post-Invoke or a version-checked boot unit) is REQUIRED
+  before relying on it; unattended-upgrades is enabled on both hosts.
+- env.sh HOST_B back to "strix2" (VPN verified); the running guardian keeps
+  its in-memory tbnet launch channel until its next restart (harmless).
+- kerntest/kernupdate/kernrevert postboot units all disabled + markers in
+  /root. Scripts kept in /root (reusable; kerntest does dual teardown +
+  peer LAN heal + bringup + gates).
+- Wrong-generation tree renamed to
+  kernel/WRONG-gen-build-tree-7.3.0-23-do-not-deploy.
+- Records that need fixing in the REPO (policy files - ask first):
+  kernel/build-deploy.sh builds from kernel/build-tree (abandoned
+  generation) - a trap; AGENTS.md names kernel/build-tree as "the kernel
+  tree" - should name candidate-b (deployed) and port-7.3.7; kernel/patches/
+  documents the abandoned generation only.
+- Evidence: postboot-kerntest-20261224-170724.log,
+  upstream-prefill-sync/01-perf-kerntest.jsonl, 01-perf-kerntest2.jsonl.
+
+## 2026-12-24 17:45 — STAYING on 7.3.0-23: persistence made real and verified; build-deploy fixed
+
+### Decision (user): stay on the newer kernel
+Both hosts now boot 7.3.0-23-generic (stable 7.3.7) by a HARD grub pin, with
+the validated baseline-B port (thunderbolt 711F27AFE80790DB22AF06C /
+thunderbolt_stream E8D1A0896FCE8875B044AD0).
+
+### What makes it persist
+- Modules live in /lib/modules/7.3.0-23-generic/updates/thunderbolt/*.ko.zst
+  on BOTH hosts. depmod's search order is "updates" first, so they win over
+  the kernel dir, and a linux-modules package update cannot overwrite them.
+  The stock copies are back, untouched, in kernel/drivers/thunderbolt/.
+- The initramfs (MODULES=most) carries ONLY the updates/ copies - verified in
+  the image and in a real boot. No early-coldplug stock load.
+- GRUB_DEFAULT hard-pinned to the 7.3.0-23 entry on both hosts; grubenv
+  cleared (no saved/next leftovers).
+- Kernel packages marked manually installed (strix1: image, modules,
+  headers, hwe-headers/tools, tools, zfs + v4l2loopback main-modules; strix2:
+  image, modules, headers, hwe-headers) so autoremove can never take the
+  pinned kernel. The hwe-edge metapackage will still install newer ABIs; they
+  are never booted until deliberately migrated (see below).
+- SAFETY NET: gufo-prod.service.d/70-baseline-guard.conf adds
+  ExecStartPre=scripts/check-kernel-baseline.sh. It blocks prod from starting
+  when the loaded thunderbolt/thunderbolt_stream srcversions are not the line
+  for the running kernel in strix-dual-exp/kernel/baselines.txt, on this host
+  or on the peer. It never blocks on absence (stream not bound yet) or on an
+  unreachable peer - those only warn. Tested on all four paths standalone and
+  in the real unit path at the 17:32 boot ("baseline-guard: OK").
+
+### Verification (default-path reboot of BOTH hosts, 17:28-17:34)
+- strix2 then strix1 rebooted with no one-time grub entry: uname 7.3.0-23,
+  loaded srcversions = baseline, resolved path updates/thunderbolt/.
+- Dual bringup ATTACHED-OK first try, prod /ready 200 in ~64 s, guard OK.
+- canary FAST 2229.4 / 2228.5 / 2224.6 tps (01-perf-persist.jsonl).
+  Quiet steady state (01-perf-persist2.jsonl): r1-0 6010c139b52f76b7 7.6 s,
+  r1-1 9a2cafecc3673bf0 7.8 s, r2-0 1785d6b547a6aeb9 4.7 s.
+- NOTE for future gates: the FIRST gate request after a fast prod start
+  overlaps the guardian's own judging cycle and reads slow (13-16 s for
+  r1-0). Canary and any later run are clean. Not a regression.
+
+### Repo changes (committed locally a26c1a7, NOT pushed - see below)
+- kernel/build-deploy.sh rewritten: source tree selected BY KERNEL RELEASE
+  (rc3 -> candidate-b, 7.3.0-23 -> port-7.3.7), builds in a scratch copy,
+  deploys to updates/ (PEER=1 mirrors to $HOST_B), refuses any build whose
+  srcversions are not in kernel/baselines.txt (FORCE=1 to adopt a new one),
+  and proves the modules resolve from updates/. build-tree is no longer
+  selectable. Ran for real on both hosts.
+- kernel/port.sh: the three-way merge as a script (ours=candidate-b,
+  base=vanilla rc3, theirs=target kernel). Self-test reproduced today's
+  validated port byte-for-byte and flagged the one known xdomain.c conflict.
+- kernel/patches-port-7.3.7/: the tracked delta vs pristine 7.3.7 (4 files);
+  round-trip verified identical to port-7.3.7/.
+- kernel/baselines.txt: validated srcversions per kernel (rc3 + 7.3.0-23).
+- kernel/README.md: which generation is which, where modules live, how to
+  adopt a new kernel, the lessons.
+- scripts/check-kernel-baseline.sh: the guard. .gitignore: kernel/port-*/.
+- Secret scan of the staged diff: clean. port-7.3.7/ stays a local build
+  tree (reproducible from the patches). The wrong-generation tree was
+  deleted.
+
+### Still open
+- PUSH IS HELD: origin/main is at 651b1de, local is a26c1a7. Reason: the
+  policy scan-before-push cannot pass while HANDOVER-TBSTREAM.md is tracked
+  in the repo (see next item).
+- HANDOVER-TBSTREAM.md is still a TRACKED file in strix-dual-exp (added in
+  651b1de, Nov 07) although AGENTS.md says it is local-only. The tracked copy
+  has ~162 lines with LAN/VPN/tbnet addresses or host names, and it is in the
+  public GitHub history. Awaiting the user's decision: remove the tracked
+  copy (fast-forward) and/or history scrub (needs branch protection lifted).
+- AGENTS.md still names kernel/build-tree under "Kernel trees". Proposed
+  row wording sent to the user; not edited (policy file).
+- strix2's /root/strix-dual-exp is a plain copy, not a git clone: it has
+  none of today's repo changes (it does not need them; the guard and
+  build-deploy run on strix1, bringup.sh is unchanged).
+- Migrating to a later 7.3.y: kernel/README.md procedure - port, deploy,
+  gate on the pair, record in baselines.txt, move the pin. Do NOT just boot a
+  newer ABI: the guard will (by design) block prod.
+- The r8169 post-boot link wedge on strix2 did not recur in the last two
+  boots. Recipe if it does: flap enp97s0 + networkctl reconfigure.
+- One-off boot units (kernupdate/kernrevert/kerntest/persist) removed;
+  scripts + markers archived in evidence/postboot-scripts-20261224/.
+
+## 2026-12-24 18:00 — policy change (user decision): the handover is tracked in the repo
+
+- "We can track the handover file, and update the agents.md." HANDOVER-TBSTREAM.md
+  is now a tracked file of strix-dual-exp and is published with it (public
+  GitHub mirror + private git server). /root/HANDOVER-TBSTREAM.md is a
+  SYMLINK to the repo copy: one file, committed with each phase's records.
+- AGENTS.md updated accordingly: the handover is no longer "local - never
+  publish"; the scan rule gained one exception - the handover may name hosts
+  and site addressing but must still carry no credentials/private keys, no
+  machine identifiers (UUIDs/MACs), none of our publicly routable addresses,
+  and not the private-server endpoint. The "Kernel trees" row now names
+  candidate-b as the deployed source of truth, the port patches, and marks
+  build-tree/patches as the abandoned generation.
+- Redacted from the handover itself before tracking (two places): the VPN
+  hub's public address (written today in the 16:05 entry) and the private git
+  server endpoint (an October entry; it had been in the published Nov-07
+  snapshot already). Hostnames and LAN/VPN/tbnet addressing remain, by the
+  user's decision. MACs/UUIDs: none were ever in the file.
+- Resolves the two "still open" items of the 17:45 entry (push held; AGENTS.md
+  row). Kernel persistence landed as a26c1a7; this change is the commit after.
