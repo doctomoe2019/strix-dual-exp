@@ -4706,3 +4706,40 @@ and single-machine output parity.
 - The first drill's FAIL lines for the router were bugs in the drill's own
   request helper and status check, not router failures.
 - The 95 s prefill collapse of the first evaluation window stands unexplained.
+
+## 2026-12-25 22:15 — PAIR-ROUTER IN PRODUCTION, AS CONFIGURED (user: "as is for now; we will check whether the timeouts are the right ones in production")
+
+### Decision
+- `pair-router.service` is a production endpoint from now on: port 15010
+  (`0.0.0.0`), enabled, so it starts at boot beside `gufo-prod`, with the
+  settings it was installed with: Qwen the default and in residence, idle
+  return after 900 s, maximum DeepSeek stay 3600 s once nothing is in
+  flight, drain 120 s, hold 600 s, `Retry-After` 120 s.
+- Port 15003 is unchanged. A client uses the router only when pointed at
+  15010; everything else keeps going to Qwen directly.
+
+### Verified through the router (22:14)
+- Smoke 7/7 in 4 s: sanity, tool call, usage fields, image, JSON schema,
+  `/v1/messages`, chunked upload with `100-continue`.
+- Gold `r1-0`, `r1-1`, `r2-0` through 15010 hash as at the 0.45.0 cutover
+  (`6010c139b52f76b7`, `9a2cafecc3673bf0`, `1785d6b547a6aeb9c`).
+- Evidence (gitignored): `evidence/ds41-probe/router-prod-2214/`.
+
+### For the review of the timeouts
+- `curl http://127.0.0.1:15010/pair/status`: counts of requests served, held
+  and refused, and the last 40 swaps with reason, seconds and outcome.
+  `journalctl -u pair-router` has each swap and residency change.
+- What would point at a wrong setting: refusals while a swap runs (the
+  outgoing model was still wanted); waits close to 600 s; a `max residency`
+  return in the middle of use, or an idle return followed at once by a new
+  swap; drains that cut requests.
+- Settings are environment on the unit (`systemctl edit pair-router`);
+  restarting the router does not touch the models.
+
+### Not done
+- The router does not own port 15003. Making it the port every existing
+  client uses would mean moving `gufo-prod` to another port and restarting
+  it (about two minutes down), and changing the scripts that name 15003
+  (`probe-pair-main.sh`, `prod-verify.sh`, `pair-residency.sh`,
+  `pair-router.py`, the window scripts). That needs its own window and the
+  user's go-ahead.
