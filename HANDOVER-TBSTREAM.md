@@ -4867,3 +4867,8 @@ and single-machine output parity.
   router running ends 0.
 - The router was restarted twice for the new code; the models were not
   touched. Production verified before and after.
+- `scripts/prod-verify.sh`: the battery appends to its gold file and the
+  check wants exactly three rows, so a rerun with a tag already used (here
+  `final`, first used at 20:13) reported FAILED with every check passing.
+  It now replaces its own output files first. Production itself was fine:
+  six rows, all with the right hashes.

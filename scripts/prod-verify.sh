@@ -11,6 +11,10 @@ set -o pipefail
 S=/root/strix-dual-exp/scripts
 TAG=${1:-check}
 OUT=/root/strix-dual-exp/evidence/ds41-probe/prod-verify-$TAG
+# The battery appends to its file, and the gold check wants exactly three
+# rows: a rerun with the same tag starts from this run's files alone.
+rm -rf "$OUT/gold.jsonl" "$OUT/gold.jsonl.manifest.json" "$OUT/gold.log" \
+  "$OUT/smoke" "$OUT/smoke.txt"
 mkdir -p "$OUT"
 rc=0
 
