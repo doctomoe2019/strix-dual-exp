@@ -1,0 +1,27 @@
+# pair-router: one URL for the two models the TP=2 pair can hold. It sends
+# each request by its model name to the model in residence (Qwen on 15003,
+# DeepSeek on 15005) and swaps the pair on request through
+# scripts/pair-residency.sh. The default model is Qwen; the pair returns to it
+# after PAIR_ROUTER_IDLE_S without a DeepSeek request, and at
+# PAIR_ROUTER_MAX_RESIDENCY_S once nothing is in flight. The port is opt-in:
+# nothing moves here unless a client is pointed at it. See pair-router.py.
+# scripts/pair-router-selftest.py exercises it without the pair.
+
+[Unit]
+Description=pair-router: one URL for the two models the TP=2 pair can hold
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /root/strix-dual-exp/scripts/pair-router.py
+Environment=PAIR_ROUTER_PORT=15010
+Environment=PAIR_ROUTER_BIND=0.0.0.0
+Environment=PAIR_ROUTER_IDLE_S=900
+Environment=PAIR_ROUTER_MAX_RESIDENCY_S=3600
+# The swap command runs systemctl, ssh and curl as root.
+Environment=HOME=/root
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

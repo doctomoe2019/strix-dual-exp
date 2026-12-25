@@ -4481,6 +4481,9 @@ is cold, so the first requests re-prefill.
   has changed neither piece since `v0.45.0`. Until it is fixed, use the
   OpenAI-compatible routes, or disable thinking on `/v1/messages`, or run
   without the drafter.
+  **Corrected in the 21:00 entry below:** the trigger is sampling (the
+  model's default, temperature 1), not thinking or the route; the cause is
+  two different draws for the first token on a pair, and it is fixed locally.
 
 ### Two performance limits
 - Prefill of unseen text is bound by the NVMe, not the GPU. Each rank reads
@@ -4507,6 +4510,8 @@ is cold, so the first requests re-prefill.
   on its RDMA pair (106 plain, 137 DSpark at 4 users); how that arises with
   only a serial plan is not established. Qwen's engine does offer batched plans
   on a pair.
+  **Corrected in the 21:00 entry below:** that table sums each request's own
+  decode rate; it is not wall-clock throughput.
 
 ### Not tested
 Contexts beyond about 36K tokens, image understanding beyond one solid colour,
@@ -4538,3 +4543,166 @@ and single-machine output parity.
   pair.
 - The same NVMe wake-up latency was seen once on Qwen production after a pause;
   it is a candidate for the aged-cache canary slowdown and was not pursued.
+
+## 2026-12-25 21:00-22:10 — FIRST-TOKEN FIX BUILT, DEEPSEEK AS A SUPERVISED UNIT, PAIR-ROUTER (user: "implement as recommended, do not report upstream")
+
+### What ran
+- Three parked periods, about 33 min in all, each ended with production
+  restored and verified by `scripts/prod-verify.sh`: the fix window
+  21:23:06-21:37:11, drill 1 21:40-21:52, drill 2 21:55-22:03.
+- Nothing was pushed to any gufo remote, and nothing was reported upstream.
+
+### The first-token failure: cause, fix, measurements
+- Correction of the 17:40 entry. The trigger is sampling at plain softmax
+  (temperature above 0, top_p 1), which is the DeepSeek model's default in
+  gufo: any request that omits `temperature`. Thinking and the route played
+  no part; the earlier passing chat checks all sent `temperature: 0`.
+- Cause, from the code and confirmed by the matrix below. Before its first
+  decode step the scheduler publishes a preview of the first token. For such
+  a request `PreviewFirstToken` (`src/models/deepseek41flash/runner.cpp`)
+  takes the device's draw: a Gumbel value keyed by the sampler's RNG state.
+  On one host the first DSpark cycle draws its anchor with the same keyed
+  draw. On a pair the cycle is never keyed (`prepare()` in
+  `runtime/v41_session.cpp`, `!s->engine->tp`), so its anchor was a host
+  sampler draw: a different sample from the same distribution. When they
+  differed, the scheduler threw. The defect is in gufo v0.45.0 and on
+  upstream `main`.
+- Measured before the fix, production's binary, `UD-Q2_K_XL` with the
+  drafter, 4 sessions, `scripts/ds41-sample-matrix.py` (two routes x four
+  prompts x seeds 1-3): default sampling 3 of 12 fail per route;
+  temperature 0.7 3 of 12; top_p 0.95 0 of 12; temperature 0 0 of 4; default
+  sampling with thinking off 0 of 4. That is 6 failures in 32 sampled
+  plain-softmax requests, not "most requests" as I had estimated. All fell
+  on one seed: the Gumbel noise depends on the key and the token alone, so
+  one seed favours the runner-up token across prompts with similar openings.
+- The fix: `prepare()` draws the anchor by key wherever the request draws
+  from softmax (`DrawTemperature`), on a pair too. The rows after the anchor
+  keep the pair's sampled-block design; on one host the two conditions
+  coincide, so nothing changes there. Both ranks draw the same token because
+  a pair's activations are bit-identical on both ranks (upstream's "TP2
+  exactness").
+- Measured after the fix: 86 requests, none failed, in every cell; the same
+  seed repeats its text exactly; the three greedy gold contents hash as
+  before (`r1-0` `f51906043f753552`, `r1-1` `9a2cafecc3673bf0`,
+  `r2-0` `d265daf817d3831e`); smoke 7/7 (was 6/7); thinking checks 7/7.
+- Where it lives: commit `137b9d35` on `prod/ds41-preview-fix`, a new
+  worktree `/root/gufo-ds41` of `/root/gufo-main`, based on `83048da6`.
+  Production's branch (`prod/tbstream-on-main`), binary and source are
+  unchanged. The patch and its record are `gufo/ds41-fix/` here. Artifact
+  `/nix/store/9v0krs0s7bs4nsz0c42a5wxnd5nxkdiv-gufo-0.45.0`
+  (`0.45.0 (137b9d3)`), built with `nix build .#release --no-link
+  --print-out-paths --cores 30 --max-jobs 1 --accept-flake-config` in 334 s
+  with production parked, on both hosts. Only `gufo-ds41` uses it.
+- `AGENTS.md`'s table of trees does not list `/root/gufo-ds41`; it is local
+  only and must never be pushed, like `/root/gufo-main`.
+- Workarounds without the fix: `temperature: 0`, any `top_p` below 1, or no
+  drafter.
+
+### Concurrency: correction
+- The 17:40 entry left upstream's "near-linear scaling to 8 users" on its
+  pair unexplained. Their harness reports the mean over rounds of the sum of
+  each request's own decode rate (`tools/gufo/model_bench/render.py`,
+  `_serving_rate`), and a request waiting its turn still reports full
+  speed. Our 4-user run has the same shape: per request 27-29 tok/s as the
+  server reports it (sum about 112; their table 106), wall-clock total 28.
+  A DeepSeek pair serves one session at a time by design. No local change.
+
+### DeepSeek as a unit, and the swap
+- `scripts/gufo-ds41.service` is installed, disabled and inactive: the pair
+  on port 15005 with the drafter, 4 sessions, context 65536, RAM cache 4
+  GiB, `--no-download`, canary threshold 1000 tok/s, its own logs
+  (`evidence/serve-guardian-ds41.log`). Its guardian is
+  `scripts/serve-guardian-pair.sh`, a copy of `serve-guardian-main.sh` with
+  the command line parameterised (`SERVE_SPEC` mtp, dspark or off,
+  `SERVE_NO_DOWNLOAD`, `SERVE_EXTRA_ARGS`, `SERVE_LOG_BASE`); with
+  `SERVE_SPEC` unset it builds production's arguments byte for byte, as
+  checked against production's environment. Production's own guardian script
+  is not touched.
+- The binary is operational state: drop-in
+  `/etc/systemd/system/gufo-ds41.service.d/50-binary.conf` (copy
+  `/root/50-ds41-binary.conf.137b9d3`).
+- The two units never run together: each declares `Conflicts=` on the
+  other. systemd here (259) applies `Conflicts=` only from the unit that
+  declares it, measured with throwaway units, so production carries a new
+  drop-in `/etc/systemd/system/gufo-prod.service.d/80-ds41-conflict.conf`
+  (copy `/root/80-ds41-conflict.conf`). It was applied with a reload and no
+  restart (same MainPID, NRestarts 0). Drill: `systemctl start gufo-prod`
+  while `gufo-ds41` was active stopped the latter.
+- `scripts/pair-residency.sh qwen|ds41|status` is the swap. It stops the
+  other unit, starts the target's, and waits for `/ready` answered with the
+  right model name by a process in that unit's cgroup; when the target never
+  comes up it stops it, restores qwen and exits 1 (2 if even that failed).
+  Measured: qwen to ds41 105 s; ds41 to qwen 82 s; a failed swap back to
+  qwen in 143 s with exit 1.
+- `scripts/pair-drill.sh TAG [unit] [conflict] [router] [fallback]` drills it
+  on the real pair. Drill 1 failed in the fallback step and showed two
+  weaknesses in my swap command, both fixed before drill 2 passed (457 s):
+  the fallback's wait shared the target's short budget, and stopping one
+  model waited for "no serve process at all", so it counted the other
+  model's loading processes as leftovers. Now `FALLBACK_S` (300) is the
+  fallback's own budget and a model's processes are told apart by its unit's
+  cgroup here and its model path on the peer.
+
+### pair-router (opt-in port)
+- `scripts/pair-router.py` (Python standard library only), installed from
+  `scripts/pair-router.service`, enabled and running on port 15010.
+- It sends each request by its `model` name to the model in residence: the
+  resident model at once; the other model after a swap, holding the request
+  meanwhile (measured 107.6 s for a DeepSeek request). A request for the
+  model being put away during a swap, or one that waits longer than 600 s,
+  gets 503 with `Retry-After` instead of being cut. Before a swap it lets
+  requests in flight finish (up to 120 s). A request without a model, or
+  with an unknown name, goes to the model in residence.
+- Policy: Qwen is the default and in residence. The pair returns to it after
+  900 s without a DeepSeek request, and after 3600 s of DeepSeek once
+  nothing is in flight. All of it is environment for the unit
+  (`PAIR_ROUTER_*`, listed in the script).
+- `GET /v1/models` lists both models with the one in residence marked;
+  `GET /pair/status` shows the router's state and swap history. Aliases:
+  `qwen`, `ds41`, `deepseek`. WebSocket upgrades are refused with 501.
+- Clients opt in by using port 15010; port 15003 is production as before.
+- `scripts/pair-router-selftest.py` exercises the router without a GPU
+  against two `scripts/fake-text-server.py` processes (22 scenarios: swap on
+  request, drain, requests during a swap, idle and max-residency returns, a
+  failed swap, streaming, chunked upload with 100-continue, aliases); it
+  passed three times in a row.
+
+### Scripts added or changed
+- New: `ds41-sample-matrix.py`, `ds41-fix-window.sh`, `pair-residency.sh`,
+  `pair-router.py`, `pair-router.service`, `pair-router-selftest.py`,
+  `fake-text-server.py`, `gufo-ds41.service`, `serve-guardian-pair.sh`,
+  `pair-drill.sh`, `gufo/ds41-fix/`.
+- Evidence (gitignored): `evidence/ds41-probe/window-w5-fix.log`,
+  `window-w5-fix-out/`, `w5-fix-*-matrix.jsonl`, `drill-w6-drill.log`,
+  `drill-w6b-drill.log`, `drill-*-router.log`.
+
+### State at 22:10
+- Production: gufo 0.45.0 (`83048da`) on both ranks, `gufo-prod` active with
+  NRestarts 0, `/ready` 200, smoke 7/7, the three gold hashes match, kernel
+  baseline OK.
+- `gufo-ds41` installed, inactive, disabled (it never starts unless asked).
+- `pair-router` active and enabled. Qwen in residence.
+- Token files and helper files removed from both hosts; no transient units.
+
+### Rollback
+- Router: `systemctl disable --now pair-router`, then remove
+  `/etc/systemd/system/pair-router.service`.
+- The conflict from production's side: delete
+  `/etc/systemd/system/gufo-prod.service.d/80-ds41-conflict.conf` and run
+  `systemctl daemon-reload` (no restart).
+- DeepSeek as a unit: `systemctl stop gufo-ds41` (a no-op unless it runs),
+  then remove `gufo-ds41.service` and its `.d/` directory and reload.
+- Production's binary, branch, unit options and cache are as before.
+
+### Open
+- Not reported upstream, by the user's decision: the first-token defect
+  (v0.45.0 and `main`) with its fix, and the multi-user benchmark table.
+- When production moves to a newer main, cherry-pick `137b9d35` onto that
+  base and rebuild for `gufo-ds41` in a parked window.
+- A swap costs about two minutes with nothing served, and clients whose
+  timeouts are shorter give up while the router holds their request.
+- DeepSeek's cache is in RAM only, so every swap loses it; Qwen keeps its
+  disk cache. `/models-ds41` (318 GiB per host) is kept.
+- The first drill's FAIL lines for the router were bugs in the drill's own
+  request helper and status check, not router failures.
+- The 95 s prefill collapse of the first evaluation window stands unexplained.

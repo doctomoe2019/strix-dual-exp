@@ -1,0 +1,49 @@
+# DeepSeek V4.1 Flash 1214 on the TP=2 pair, supervised like gufo-prod. The
+# two units never run together: one pair, one /dev/tbstream0, and the models
+# need 71.5 and 100-105 GiB of the same 120 GiB pool. Each unit declares
+# Conflicts on the other (gufo-prod's side is its drop-in
+# 80-ds41-conflict.conf): systemd 259 applies Conflicts= only from the unit
+# that declares it, so one declaration is not enough. Not enabled at boot;
+# the pair comes up on Qwen, and scripts/pair-residency.sh (called by
+# scripts/pair-router.py or by hand) switches models. The binary is
+# operational state: a drop-in sets it, as gufo-prod's 45-main-line.conf
+# does. See HANDOVER-TBSTREAM.md.
+
+[Unit]
+Description=gufo DeepSeek V4.1 Flash 1214 on the TP=2 pair (guardian-supervised; swaps with gufo-prod)
+After=network.target
+Conflicts=gufo-prod.service
+
+[Service]
+Type=simple
+ExecStart=/bin/bash /root/strix-dual-exp/scripts/serve-guardian-pair.sh
+Environment=SERVE_PORT=15005
+Environment=HOST=0.0.0.0
+Environment=SERVE_MODEL=/models-ds41/deepseek41-q2/UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf
+Environment=SERVE_MODEL_NAME=DeepSeek-V4.1-Flash-1214
+Environment=SERVE_CONTEXT=65536
+Environment=SERVE_SESSIONS=4
+Environment=SERVE_SPEC=dspark
+Environment=SERVE_DRAFT=/models-ds41/deepseek41-q2/DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf
+Environment=SERVE_MM_PROJ=/models-ds41/deepseek41-q2/mmproj-BF16.gguf
+Environment=SERVE_CACHE_RAM_BYTES=4294967296
+Environment=SERVE_NO_DOWNLOAD=1
+# The pair's token lives in memory only.
+Environment=SERVE_TOKEN_FILE=/run/gufo-ds41/tp.token
+# The canary body is 5.2K tokens on this tokenizer and prefilled at about
+# 1,900 tok/s warm; the drives take seconds to wake after idle, so the
+# threshold keeps a wide margin.
+Environment=SERVE_CANARY_TPS=1000
+Environment=SERVE_CANARY_TOKENS=8192
+# Its own log and cycle directories, beside production's.
+Environment=SERVE_LOG_BASE=/root/strix-dual-exp/evidence/serve-guardian-ds41
+# The GGUF digest cache resolves through HOME (see gufo-prod's 50-home.conf).
+Environment=HOME=/root
+Restart=always
+RestartSec=30
+LimitMEMLOCK=infinity
+Nice=-5
+ExecStartPre=/bin/bash /root/strix-dual-exp/scripts/check-kernel-baseline.sh
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,38 @@
+From 137b9d35d9b5ed5caa17d853e46b59f692b2cfde Mon Sep 17 00:00:00 2001
+From: doctomoe <doctomoe@localhost>
+Date: Fri, 25 Dec 2026 21:04:31 +0100
+Subject: [PATCH] fix(deepseek41flash): draw a pair's first DSpark anchor by
+ key, as the first-token preview does
+
+---
+ src/models/deepseek41flash/runtime/v41_session.cpp | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/src/models/deepseek41flash/runtime/v41_session.cpp b/src/models/deepseek41flash/runtime/v41_session.cpp
+index 1cf46876..3d02913d 100644
+--- a/src/models/deepseek41flash/runtime/v41_session.cpp
++++ b/src/models/deepseek41flash/runtime/v41_session.cpp
+@@ -879,9 +879,18 @@ int prepare(Cycle& c, char* error, size_t capacity) {
+       return 1;
+     }
+     int anchor = -1;
+-    if (c.keyed) {
++    /* The anchor is drawn by key wherever the request draws from softmax
++     * (DrawTemperature): the first-token preview took that draw, and a later
++     * step compares the two. A TP2 pair's rows after the anchor are not keyed
++     * (c.keyed); its anchor is, so the ranks draw the same token from the
++     * state both hold. */
++    const float anchor_temperature =
++        sampler && sampler->draw_temperature
++            ? sampler->draw_temperature(sampler->ctx)
++            : 0.0f;
++    if (anchor_temperature > 0.0f) {
+       const uint64_t key = sampler->rng(sampler->ctx);
+-      if (ds41_session_draw(s, c.temperature, key, key, &anchor) == 0) {
++      if (ds41_session_draw(s, anchor_temperature, key, key, &anchor) == 0) {
+         (void)sampler->uniform(sampler->ctx);
+         record(sampler, s->logits.data(), n_vocab, anchor);
+       }
+-- 
+2.53.0
+

@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+"""Exercise pair-router.py without a GPU.
+
+Two fake-text-server.py processes stand in for the pair's two models and a
+stand-in for pair-residency.sh (this file, called with --swap) switches them:
+it stops the running fake, starts the other, and waits for its /ready. The
+scenarios cover plain forwarding, the swap on request, requests that arrive
+during a swap, streaming, drain, the idle and max-residency returns, a failed
+swap, chunked uploads with 100-continue, and the router's own routes.
+
+Usage: pair-router-selftest.py [--port N] [--keep]
+  --port N   the router's port for the test (default 18990); the fakes take
+             the two ports above it
+Exit status is 0 when every scenario passes.
+"""
+import argparse
+import http.client
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROUTER = os.path.join(HERE, "pair-router.py")
+FAKE = os.path.join(HERE, "fake-text-server.py")
+MODELS = {"qwen": "fake-qwen", "ds41": "fake-ds41"}
+
+
+# ---- the stand-in for pair-residency.sh -----------------------------------
+def fake_swap(target):
+    control = json.load(open(os.environ["FAKE_CONTROL"]))
+    running = control.get("pid")
+    if running:
+        try:
+            os.kill(running, signal.SIGTERM)
+            for _ in range(50):
+                os.kill(running, 0)
+                time.sleep(0.05)
+        except OSError:
+            pass
+    if control.get("fail") == target:
+        json.dump(dict(control, pid=None), open(os.environ["FAKE_CONTROL"], "w"))
+        print(f"fake swap -> {target}: failing on request", file=sys.stderr)
+        return 1
+    port = int(os.environ["FAKE_QWEN_PORT" if target == "qwen" else "FAKE_DS41_PORT"])
+    startup = 0.8 if target == "qwen" else 1.5
+    child = subprocess.Popen([sys.executable, FAKE, "--port", str(port),
+                              "--name", MODELS[target], "--startup-s", str(startup)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    json.dump(dict(control, pid=child.pid), open(os.environ["FAKE_CONTROL"], "w"))
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/ready", timeout=1) as r:
+                if r.status == 200:
+                    print(f"fake swap -> {target}: ready", file=sys.stderr)
+                    return 0
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.1)
+    return 1
+
+
+# ---- helpers ---------------------------------------------------------------
+def post(port, path, body, headers=None, timeout=60):
+    data = json.dumps(body).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data,
+                                 headers={"Content-Type": "application/json", **(headers or {})})
+    started = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.load(resp), resp.headers, time.time() - started
+    except urllib.error.HTTPError as error:
+        raw = error.read()
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = {"raw": raw[:200].decode(errors="replace")}
+        return error.code, parsed, error.headers, time.time() - started
+
+
+def get(port, path, timeout=10):
+    started = time.time()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout) as resp:
+            return resp.status, json.load(resp), resp.headers, time.time() - started
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()[:200], error.headers, time.time() - started
+
+
+def stream(port, body, timeout=60):
+    """A streamed chat exchange through the router: (status, text, done, seconds)."""
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
+                                 data=json.dumps(dict(body, stream=True)).encode(),
+                                 headers={"Content-Type": "application/json"})
+    started, text, done = time.time(), "", False
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            for raw in resp:
+                line = raw.decode(errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    done = True
+                    break
+                event = json.loads(data)
+                text += event["choices"][0]["delta"].get("content") or ""
+    except urllib.error.HTTPError as error:
+        text = error.read()[:200].decode(errors="replace")
+        return error.code, text, False, time.time() - started
+    return resp.status, text, done, time.time() - started
+
+
+def status(port):
+    return get(port, "/pair/status")[1]
+
+
+def wait_resident(port, key, limit=25):
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        if status(port)["resident"] == key:
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def content(body):
+    """The answer text of a chat completion, or "" for anything else."""
+    try:
+        return body["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, TypeError):
+        return ""
+
+
+def chat(model=None, **extra):
+    body = {"messages": [{"role": "user", "content": "Describe the sea in one sentence."}],
+            "max_tokens": 32}
+    if model:
+        body["model"] = model
+    body.update(extra)
+    return body
+
+
+def chunked_continue(port):
+    """A chunked request body with Expect: 100-continue on a raw socket."""
+    payload = json.dumps(chat(MODELS["ds41"])).encode()
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
+        sock.sendall(("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                      "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
+                      "Expect: 100-continue\r\n\r\n").encode())
+        interim = b""
+        while b"\r\n\r\n" not in interim:
+            interim += sock.recv(4096)
+        sock.sendall(f"{len(payload):x}\r\n".encode() + payload + b"\r\n0\r\n\r\n")
+        rest = b""
+        while True:
+            part = sock.recv(65536)
+            if not part:
+                break
+            rest += part
+    head, _, body = rest.partition(b"\r\n\r\n")
+    return interim.split(b"\r\n")[0].decode(), head.split(b"\r\n")[0].decode(), \
+        json.loads(body)["choices"][0]["message"]["content"]
+
+
+def free(port):
+    """Nothing is listening on the port (TIME_WAIT sockets do not count)."""
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+# ---- the scenarios ---------------------------------------------------------
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--swap", choices=sorted(MODELS), help=argparse.SUPPRESS)
+    parser.add_argument("--port", type=int, default=18990)
+    parser.add_argument("--keep", action="store_true", help="keep the router and fakes running")
+    args = parser.parse_args()
+    if args.swap:
+        return fake_swap(args.swap)
+
+    router_port = args.port
+    qwen_port, ds41_port = router_port + 1, router_port + 2
+    for port in (router_port, qwen_port, ds41_port):
+        if not free(port):
+            print(f"port {port} is in use; pass another --port")
+            return 2
+    control = os.path.join("/tmp", f"pair-router-selftest-{os.getpid()}.json")
+    json.dump({"pid": None, "fail": None}, open(control, "w"))
+
+    def router_env(**policy):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PAIR_ROUTER_")}
+        env.update({
+            "PAIR_ROUTER_PORT": str(router_port), "PAIR_ROUTER_BIND": "127.0.0.1",
+            "PAIR_ROUTER_SWAP_CMD": f"{sys.executable} {os.path.abspath(__file__)} --swap",
+            "PAIR_ROUTER_QWEN_MODEL": MODELS["qwen"], "PAIR_ROUTER_QWEN_PORT": str(qwen_port),
+            "PAIR_ROUTER_DS41_MODEL": MODELS["ds41"], "PAIR_ROUTER_DS41_PORT": str(ds41_port),
+            "PAIR_ROUTER_IDLE_S": "3", "PAIR_ROUTER_MAX_RESIDENCY_S": "0",
+            "PAIR_ROUTER_DRAIN_S": "8", "PAIR_ROUTER_HOLD_S": "60",
+            "PAIR_ROUTER_SWAP_TIMEOUT_S": "60", "PAIR_ROUTER_RETRY_AFTER_S": "7",
+            "PAIR_ROUTER_POLL_S": "0.5", "PAIR_ROUTER_CLIENT_TIMEOUT_S": "30",
+            "FAKE_CONTROL": control, "FAKE_QWEN_PORT": str(qwen_port),
+            "FAKE_DS41_PORT": str(ds41_port),
+        })
+        for key, value in policy.items():
+            env["PAIR_ROUTER_" + key] = str(value)
+        return env
+
+    processes, log = [], open(f"/tmp/pair-router-selftest-{os.getpid()}.log", "w")
+    failed = 0
+
+    def start(cmd, env, name):
+        child = subprocess.Popen(cmd, env=env, stdout=log, stderr=log)
+        processes.append((name, child))
+        return child
+
+    def swap_now(target):
+        subprocess.run([sys.executable, os.path.abspath(__file__), "--swap", target],
+                       env=router_env(), check=False)
+
+    def check(name, ok, detail=""):
+        nonlocal failed
+        failed += not ok
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}: {detail}", flush=True)
+        return ok
+
+    def stop_all():
+        for _, child in reversed(processes):
+            if child.poll() is None:
+                child.terminate()
+        for _, child in reversed(processes):
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+        pid = json.load(open(control)).get("pid")
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+    try:
+        swap_now("qwen")
+        router = start([sys.executable, ROUTER], router_env(), "router")
+        time.sleep(1.0)
+        R = router_port
+
+        code, models, _, _ = get(R, "/v1/models")
+        states = {m["id"]: m["x_gufo_pair"].get("state") for m in models.get("data", [])}
+        check("models route", code == 200 and states.get(MODELS["qwen"]) == "resident"
+              and states.get(MODELS["ds41"]) == "unloaded", f"{code} {states}")
+
+        code, body, _, secs = post(R, "/v1/chat/completions", chat(MODELS["qwen"]))
+        check("forward to the model in residence", code == 200 and MODELS["qwen"] in
+              content(body) and secs < 1.5, f"{code} in {secs:.2f}s")
+
+        code, body, _, secs = post(R, "/v1/chat/completions", chat(MODELS["ds41"]))
+        check("a request for the other model swaps, then is served", code == 200
+              and MODELS["ds41"] in content(body) and secs >= 1.4,
+              f"{code} in {secs:.2f}s")
+        snap = status(R)
+        check("state after the swap", snap["resident"] == "ds41" and snap["counts"]["held"] == 1
+              and snap["history"][-1]["ok"], f"resident={snap['resident']} held={snap['counts']['held']}")
+
+        code, body, _, _ = post(R, "/v1/chat/completions", chat())
+        check("a request without a model goes to the model in residence", code == 200
+              and MODELS["ds41"] in content(body), str(code))
+
+        code, body, _, _ = post(R, "/v1/chat/completions", chat("no-such-model"))
+        check("an unknown model name reaches the server (404)", code == 404
+              and body.get("error", {}).get("code") == "model_not_found", f"{code} {str(body)[:80]}")
+
+        code, text, done, secs = stream(R, chat(MODELS["ds41"]))
+        check("streaming is relayed", code == 200 and done and MODELS["ds41"] in text,
+              f"{code} done={done} in {secs:.2f}s")
+
+        # A slow stream in flight, then a request for the other model: the
+        # router drains the stream, swaps, and refuses the outgoing model.
+        result = {}
+
+        def attempt(name, call):
+            try:
+                result[name] = call()
+            except Exception as error:  # noqa: BLE001
+                result[name] = (0, f"{type(error).__name__}: {error}", {}, 0.0)
+
+        def outgoing():
+            time.sleep(0.2)
+            attempt("outgoing", lambda: post(R, "/v1/chat/completions", chat(MODELS["ds41"])))
+
+        threads = [threading.Thread(target=attempt,
+                                    args=("slow", lambda: stream(R, chat(MODELS["ds41"], slow=True))))]
+        threads[0].start()
+        time.sleep(0.5)
+        threads += [
+            threading.Thread(target=attempt, args=("other", lambda: post(
+                R, "/v1/chat/completions", chat(MODELS["qwen"]), timeout=60))),
+            threading.Thread(target=outgoing)]
+        for thread in threads[1:]:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        for name in ("slow", "other", "outgoing"):
+            result.setdefault(name, (0, "the request did not finish", {}, 0.0))
+        s_ok = result["slow"][0] == 200 and result["slow"][2] and MODELS["ds41"] in str(result["slow"][1])
+        check("a stream in flight finishes before the swap (drain)", s_ok,
+              f"{result['slow'][0]} done={result['slow'][2]} in {result['slow'][3]:.1f}s")
+        o_code, o_body, o_headers, o_secs = result["other"]
+        check("the request that caused the swap waits and is served", o_code == 200
+              and isinstance(o_body, dict) and MODELS["qwen"] in
+              content(o_body) and o_secs >= 2,
+              f"{o_code} in {o_secs:.1f}s")
+        g_code, g_body, g_headers, _ = result["outgoing"]
+        check("a request for the model being put away gets 503 + Retry-After", g_code == 503
+              and g_body.get("error", {}).get("code") == "model_swap_in_progress"
+              and g_headers.get("Retry-After") == "7", f"{g_code} {str(g_body)[:90]}")
+
+        code, _, _, _ = post(R, "/v1/chat/completions", chat(MODELS["ds41"]), timeout=60)
+        check("a request brings the other model back", code == 200
+              and status(R)["resident"] == "ds41", f"{code} resident={status(R)['resident']}")
+        began = time.monotonic()
+        check("the pair returns to the default after the idle time", wait_resident(R, "qwen", 20),
+              f"{time.monotonic() - began:.1f}s after the last request; reasons "
+              f"{[h['reason'] for h in status(R)['history']]}")
+        check("the return was for idle", status(R)["history"][-1]["reason"] == "idle")
+
+        json.dump({"pid": json.load(open(control))["pid"], "fail": "ds41"}, open(control, "w"))
+        code, body, _, secs = post(R, "/v1/chat/completions", chat(MODELS["ds41"]))
+        check("a failed swap answers 503 and leaves the default in residence", code == 503
+              and body.get("error", {}).get("code") == "model_swap_failed"
+              and status(R)["resident"] == "qwen", f"{code} in {secs:.1f}s resident={status(R)['resident']}")
+        json.dump({"pid": json.load(open(control))["pid"], "fail": None}, open(control, "w"))
+
+        code, body, _, _ = post(R, "/v1/chat/completions", chat("deepseek"))
+        check("an alias selects its model", code == 200
+              and MODELS["ds41"] in content(body), str(code))
+
+        interim, head, answer = chunked_continue(R)
+        check("chunked upload with 100-continue", "100 Continue" in interim and " 200 " in head
+              and MODELS["ds41"] in answer, f"{interim} then {head}")
+
+        big = chat(MODELS["ds41"], pad="x" * (2 << 20))
+        code, body, _, _ = post(R, "/v1/chat/completions", big)
+        check("a 2 MiB request body", code == 200, str(code))
+
+        conn = http.client.HTTPConnection("127.0.0.1", R, timeout=10)
+        conn.request("GET", "/v1/realtime", headers={"Upgrade": "websocket",
+                                                     "Connection": "Upgrade"})
+        resp = conn.getresponse()
+        check("a WebSocket upgrade is refused with 501", resp.status == 501, f"{resp.status}")
+        resp.read(); conn.close()
+
+        conn = http.client.HTTPConnection("127.0.0.1", R, timeout=10)
+        conn.request("HEAD", "/ready")
+        resp = conn.getresponse()
+        check("HEAD passes through", resp.status == 200, str(resp.status))
+        resp.read(); conn.close()
+        code, body, _, _ = get(R, "/ready")
+        check("GET /ready is the resident model's", code == 200 and body.get("model") == MODELS["ds41"],
+              str(body))
+
+        # Max residency: with the idle time far off, four seconds of residence
+        # end at the first moment nothing is in flight.
+        router.terminate(); router.wait(timeout=10)
+        swap_now("qwen")
+        router = start([sys.executable, ROUTER], router_env(IDLE_S=600, MAX_RESIDENCY_S=4), "router")
+        time.sleep(1.0)
+        code, _, _, _ = post(R, "/v1/chat/completions", chat(MODELS["ds41"]))
+        stop = time.monotonic() + 7
+        served = 0
+        while time.monotonic() < stop:
+            code, _, _, _ = post(R, "/v1/chat/completions", chat(MODELS["ds41"]), timeout=60)
+            served += code == 200
+            time.sleep(0.5)
+        check("max residency returns the pair to the default", wait_resident(R, "qwen", 20)
+              and any(h["reason"] == "max residency" for h in status(R)["history"]),
+              f"{served} requests served; reasons {[h['reason'] for h in status(R)['history']]}")
+        router.terminate(); router.wait(timeout=10)
+    finally:
+        if args.keep:
+            print(f"router and fakes left running; log {log.name}")
+        else:
+            stop_all()
+        log.close()
+        if failed and not args.keep:
+            print(f"router log kept: {log.name}")
+        else:
+            os.remove(log.name)
+        try:
+            os.remove(control)
+        except OSError:
+            pass
+    print(f"pair-router self-test: {'PASS' if not failed else 'FAIL'} ({failed} failed)")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
