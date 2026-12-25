@@ -1,4 +1,4 @@
-From 18854a8d1f96177ce493f80b508070ad5b660b04 Mon Sep 17 00:00:00 2001
+From 789e4910587190765e40086c210b29350ce3d489 Mon Sep 17 00:00:00 2001
 From: doctomoe <doctomoe@localhost>
 Date: Thu, 24 Dec 2026 22:08:15 +0100
 Subject: [PATCH 1/3] feat(platform): add the usb4_stream OS leaf over Linux
@@ -18,22 +18,23 @@ Subject: [PATCH 1/3] feat(platform): add the usb4_stream OS leaf over Linux
  create mode 100644 tests/platform/os/platform_usb4_stream_test.cpp
 
 diff --git a/src/platform/os/CMakeLists.txt b/src/platform/os/CMakeLists.txt
-index c55cac10..20ea1600 100644
+index e740bff3..c4061381 100644
 --- a/src/platform/os/CMakeLists.txt
 +++ b/src/platform/os/CMakeLists.txt
-@@ -20,13 +20,15 @@ add_library(gufo_platform STATIC
-   "$<$<NOT:$<PLATFORM_ID:Windows>>:${CMAKE_CURRENT_SOURCE_DIR}/gpu_budget_posix.cpp>"
+@@ -21,6 +21,7 @@ add_library(gufo_platform STATIC
    "$<$<NOT:$<PLATFORM_ID:Windows>>:${CMAKE_CURRENT_SOURCE_DIR}/rdma_linux.cpp>"
    "$<$<NOT:$<PLATFORM_ID:Windows>>:${CMAKE_CURRENT_SOURCE_DIR}/storage_medium_linux.cpp>"
+   "$<$<NOT:$<PLATFORM_ID:Windows>>:${CMAKE_CURRENT_SOURCE_DIR}/utf8_console_posix.cpp>"
 +  "$<$<NOT:$<PLATFORM_ID:Windows>>:${CMAKE_CURRENT_SOURCE_DIR}/usb4_stream_linux.cpp>"
    "$<$<PLATFORM_ID:Windows>:${CMAKE_CURRENT_SOURCE_DIR}/fs_windows.cpp>"
    "$<$<PLATFORM_ID:Windows>:${CMAKE_CURRENT_SOURCE_DIR}/pages_windows.cpp>"
    "$<$<PLATFORM_ID:Windows>:${CMAKE_CURRENT_SOURCE_DIR}/page_pin_windows.cpp>"
-   "$<$<PLATFORM_ID:Windows>:${CMAKE_CURRENT_SOURCE_DIR}/process_windows.cpp>"
+@@ -28,7 +29,8 @@ add_library(gufo_platform STATIC
    "$<$<PLATFORM_ID:Windows>:${CMAKE_CURRENT_SOURCE_DIR}/gpu_budget_windows.cpp>"
    "$<$<PLATFORM_ID:Windows>:${CMAKE_CURRENT_SOURCE_DIR}/rdma_windows.cpp>"
--  "$<$<PLATFORM_ID:Windows>:${CMAKE_CURRENT_SOURCE_DIR}/storage_medium_windows.cpp>")
-+  "$<$<PLATFORM_ID:Windows>:${CMAKE_CURRENT_SOURCE_DIR}/storage_medium_windows.cpp>"
+   "$<$<PLATFORM_ID:Windows>:${CMAKE_CURRENT_SOURCE_DIR}/storage_medium_windows.cpp>"
+-  "$<$<PLATFORM_ID:Windows>:${CMAKE_CURRENT_SOURCE_DIR}/utf8_console_windows.cpp>")
++  "$<$<PLATFORM_ID:Windows>:${CMAKE_CURRENT_SOURCE_DIR}/utf8_console_windows.cpp>"
 +  "$<$<PLATFORM_ID:Windows>:${CMAKE_CURRENT_SOURCE_DIR}/usb4_stream_windows.cpp>")
  target_include_directories(gufo_platform PRIVATE ${PROJECT_SOURCE_DIR})
  target_compile_definitions(gufo_platform PRIVATE

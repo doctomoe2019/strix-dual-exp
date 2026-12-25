@@ -1,4 +1,4 @@
-From 7fc401a46bcc0eb6f771da813a30a87fa3861fb8 Mon Sep 17 00:00:00 2001
+From 6321704ea5d57e63d55288ade77624939a3a0e8b Mon Sep 17 00:00:00 2001
 From: doctomoe <doctomoe@localhost>
 Date: Thu, 24 Dec 2026 22:08:15 +0100
 Subject: [PATCH 2/3] feat(runtime): add the USB4 stream TP=2 communicator

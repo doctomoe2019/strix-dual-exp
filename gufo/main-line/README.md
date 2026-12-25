@@ -1,9 +1,9 @@
 # The main-line delta: gufo-org main plus the USB4 stream transport
 
-Production runs `gufo-org/gufo` `main` at `3855184c` (0.44.0 plus 170 commits,
-2026-12-24) plus this series, which lets `gufo serve` carry a TP=2 pair's
-tensor exchanges over Linux's `thunderbolt_stream` (`/dev/tbstream*`). Upstream's
-own TP=2 is RDMA-only.
+Production runs `gufo-org/gufo` release tag `v0.45.0` (`3b440f24`, 2026-12-24)
+plus this series, which lets `gufo serve` carry a TP=2 pair's tensor exchanges
+over Linux's `thunderbolt_stream` (`/dev/tbstream*`). Upstream's own TP=2 is
+RDMA-only.
 
 The fork (branch `feat/tp2-tbstream`, `gufo/0001-feat-tp2-tbstream-wip.patch`)
 is frozen as of 2026-12-24. None of its line commits are in main, and main
@@ -23,14 +23,16 @@ that is in part our own earlier tbstream code) rebased onto
 
 ## Built artifact in production
 
-`/nix/store/igyqzs6cg7pkmj2r7krnsvag82j4nm4f-gufo-0.44.0`, reported as
-`gufo version 0.44.0 (3855184-dirty)`. It was built with
-`nix build .#release --cores 30 --max-jobs 1 --accept-flake-config` from the
-tree that is now the local commits `18854a8d`, `7fc401a4`, `37c1aa60` on
-`prod/tbstream-on-main` in `/root/gufo-main`. The same store output is on both
-hosts (`nix copy --to ssh://<peer> <output>`). Results of its first test and of
-the deployment are in `HANDOVER-TBSTREAM.md` and, locally, in
-`evidence/main-probe/SUMMARY.md`.
+`/nix/store/fh4s37ksnabzwz5ab09pllaf0zrjhbya-gufo-0.45.0`, reported as
+`gufo version 0.45.0 (83048da)`. It was built with
+`nix build .#release --cores 30 --max-jobs 1 --accept-flake-config -o result-main`
+from the tree that is now the local commits `789e4910`, `6321704e`, `83048da6`
+on `prod/tbstream-on-main` in `/root/gufo-main`. The same store output is on both
+hosts (`nix copy --to ssh://<peer> <output>`). The 0.45.0 rebase retains both
+upstream's UTF-8 console sources and the USB4 sources in
+`src/platform/os/CMakeLists.txt`; `83048da6` also records the USB4 refusal cases
+in `text_scenarios.golden`. Results of the test and deployment are in
+`HANDOVER-TBSTREAM.md` and, locally, in `evidence/main-probe/`.
 
 ## Moving to a newer main
 

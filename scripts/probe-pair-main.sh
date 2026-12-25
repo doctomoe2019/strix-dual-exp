@@ -30,13 +30,14 @@ PROD_PORT=15003
 EV=/root/strix-dual-exp/evidence/main-probe
 STATE=/tmp/opencode/ple-p3-pair
 REMOTE_LOGS=/root/main-probe
-# Production's ranks: the serve binary under /root/newbin, subcommand first. The bracket
-# expression keeps an ssh carrier shell, whose argv holds the pattern as
-# literal text, from matching itself.
-SERVE_PAT='gufo[^ ]* serve llm'
-# The candidate's ranks, both run from its nix store output; rank 0 takes
-# --port and --host before the subcommand, so only its path identifies it.
-PAIR_PAT='gufo-0[.]44[.]0/bin/gufo'
+# Production and candidate ranks have `serve` before `llm`, but rank 0 may
+# put --host/--port between them. Match both forms; prod_serve_pid below
+# verifies the production responder by executable and cgroup.
+SERVE_PAT='gufo[^ ]* serve.*llm'
+# The candidate's ranks use the probe token file; production uses a different
+# token file. The bracket keeps an ssh carrier shell from matching its own
+# command line, and the pattern is independent of the candidate's version.
+PAIR_PAT='gufo[^ ]*/bin/gufo.*gufo-main-tp[.]token'
 mkdir -p "$EV" "$STATE"
 
 stamp() { date '+%F %T%z'; }
@@ -48,12 +49,17 @@ serves_here() { echo $(( $(pgrep -f "$SERVE_PAT" 2>/dev/null | wc -l) + $(pair_h
 serves_there() { echo $(( $(ssh root@$HOST_B "pgrep -f '$SERVE_PAT' | wc -l") + $(pair_there) )); }
 
 prod_serve_pid() {
-  local p
-  for p in $(pgrep -f "$SERVE_PAT" 2>/dev/null); do
-    if grep -q 'gufo-prod.service' "/proc/$p/cgroup" 2>/dev/null; then
-      echo "$p"
-      return 0
-    fi
+  local p exe
+  for p in /proc/[0-9]*; do
+    p=${p#/proc/}
+    grep -q 'gufo-prod.service' "/proc/$p/cgroup" 2>/dev/null || continue
+    exe=$(readlink "/proc/$p/exe" 2>/dev/null) || continue
+    case "$exe" in
+      *gufo-*/bin/.gufo-wrapped|*gufo-*/bin/gufo)
+        echo "$p"
+        return 0
+        ;;
+    esac
   done
   return 1
 }

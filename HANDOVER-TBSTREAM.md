@@ -4367,3 +4367,53 @@ is cold, so the first requests re-prefill.
   exited", SLOW cycles and tbstream wedges. The first build-induced wedge of
   18:15 is unexplained; main's shorter exchange path has not yet met that
   load. The 8k prefill gap is unexplained too.
+
+## 2026-12-25 15:05-16:58 — PRODUCTION UPDATED TO gufo v0.45.0 (user approved)
+
+### Source and artifact
+- Rebased `/root/gufo-main` `prod/tbstream-on-main` onto upstream tag `v0.45.0`
+  (`3b440f24`). The only conflict was `src/platform/os/CMakeLists.txt`; resolved
+  by retaining both upstream UTF-8 console sources and USB4 stream sources.
+- Local commits are `789e4910`, `6321704e`, `83048da6`; the last also adds the
+  three USB4 refusal cases to `text_scenarios.golden`. No push to gufo upstream.
+- Deployed `/nix/store/fh4s37ksnabzwz5ab09pllaf0zrjhbya-gufo-0.45.0`, reported
+  `0.45.0 (83048da)`, on both ranks. The strix1 production drop-in uses
+  `/root/gufo-cache-main-045-fresh`; the previous 0.44.0 drop-in is saved at
+  `/root/45-main-line.conf.before-0.45.0`, and old cache `/root/gufo-cache-main`
+  remains for rollback.
+
+### Parked validation
+- Static source/docs/dependency/extension checks and C++/Rust formatting passed.
+- Focused C++ tests: `platform_usb4_stream_test`,
+  `distributed_usb4_stream_communicator_test`, `text_scenario_test` all pass.
+  Rust: `gufo-cli` 120/120 and `gufo-text-launch` 6/6.
+- Candidate smoke 7/7; gold content hashes r1-0 `6010c139b52f76b7`, r1-1
+  `9a2cafecc3673bf0`, r2-0 `1785d6b547a6aeb9` all match. Cache acceptance 4/4:
+  cold 57,684 tokens/27,035 ms; warm 57,676 cached/4,632 ms, same answer and
+  follow-up.
+- Performance: d1 median 68.0 tok/s; p1 2,092/1,968 tok/s. Initial canary had
+  c2 1,665 and repeat ~1,630, consistent with cache pressure; fresh-cache canary
+  passed all measured cycles at 1,982–1,986 tok/s. No request errors.
+
+### Production cutover
+- `gufo-prod` restored at 16:48:23; guardian accepted cycle with canary 1,984.6
+  tok/s. Production smoke 7/7 and all three gold hashes pass on port 15003.
+- `/ready` 200; rank 0 executable and cgroup verified. No `[ERROR]` lines since
+  cutover on either rank. Probe token files removed.
+- `probe-pair-main.sh` now detects rank 0 with options before `llm`, uses a
+  token-specific candidate pattern, and verifies production by `/proc` exe+cgroup.
+  strix2 has no gufo-prod unit/drop-in; its rank is launched by the guardian over SSH.
+- The TP=2 endpoint remains Qwen3.8-Flash-Next; NemoChonk Nano was not deployed.
+
+### Rollback
+- To return to 0.44.0 main-line, restore `/root/45-main-line.conf.before-0.45.0`
+  to `/etc/systemd/system/gufo-prod.service.d/45-main-line.conf`, then
+  `systemctl daemon-reload && systemctl restart gufo-prod`; old cache
+  `/root/gufo-cache-main` is retained.
+- Fork rollback remains: delete the drop-in, daemon-reload, restart; `/root/newbin/gufo`
+  and `serve-guardian.sh` are untouched.
+
+### Open
+- Production soak continues; watch guardian log for rank exits, SLOW cycles and
+  tbstream wedges. The earlier 8k prefill gap and cache-pressure canary behavior
+  remain worth monitoring.

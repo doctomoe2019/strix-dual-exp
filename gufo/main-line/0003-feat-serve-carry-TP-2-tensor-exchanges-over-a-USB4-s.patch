@@ -1,4 +1,4 @@
-From 37c1aa60f24548dc4a49db37bc2df6ec7f871a28 Mon Sep 17 00:00:00 2001
+From 83048da677bb6d5d00a6c040c4ab4b08bb233216 Mon Sep 17 00:00:00 2001
 From: doctomoe <doctomoe@localhost>
 Date: Thu, 24 Dec 2026 22:08:15 +0100
 Subject: [PATCH 3/3] feat(serve): carry TP=2 tensor exchanges over a USB4
@@ -24,7 +24,8 @@ Subject: [PATCH 3/3] feat(serve): carry TP=2 tensor exchanges over a USB4
  src/serving/text/tp_serve.hpp                 |  3 ++
  .../distributed/tp_exchange_bench.hip.cpp     | 35 +++++++++++++++----
  tests/serving/text/text_scenario_test.cpp     |  6 ++++
- 19 files changed, 139 insertions(+), 20 deletions(-)
+ tests/serving/text/text_scenarios.golden      | 11 ++++++
+ 20 files changed, 150 insertions(+), 20 deletions(-)
 
 diff --git a/docs/two-machines/README.md b/docs/two-machines/README.md
 index b2b90a0a..1a2c2355 100644
@@ -544,6 +545,35 @@ index 1224d849..6b4ed0e2 100644
    for (const auto* transport : {"tcp", "rdma", "usb"})
      check("transport " + std::string(transport),
            [&](Config& c) { c.tp_transport = transport; });
+diff --git a/tests/serving/text/text_scenarios.golden b/tests/serving/text/text_scenarios.golden
+index 532f367b..d317e4fb 100644
+--- a/tests/serving/text/text_scenarios.golden
++++ b/tests/serving/text/text_scenarios.golden
+@@ -446,6 +446,10 @@ a device:
+   | Error: --tp-* options need --tp-world-size 2
+   exit=2 usage=0
+   reserve=4294967296 trace=0 events=0 backend=0
++a usb4 stream:
++  | Error: --usb4-stream needs --tp-world-size 2
++  exit=2 usage=0
++  reserve=4294967296 trace=0 events=0 backend=0
+ a device port:
+   | Error: --tp-* options need --tp-world-size 2
+   exit=2 usage=0
+@@ -488,6 +492,13 @@ no token:
+   | Error: TP=2 requires --tp-token-file
+   exit=2 usage=0
+   reserve=4294967296 trace=0 events=0 backend=0
++a usb4 stream:
++  exit=0 usage=0
++  reserve=4294967296 trace=0 events=0 backend=0
++a usb4 stream with a device:
++  | Error: --usb4-stream and --tp-rdma-device are alternatives; give one
++  exit=2 usage=0
++  reserve=4294967296 trace=0 events=0 backend=0
+ transport tcp:
+   exit=0 usage=0
+   reserve=4294967296 trace=0 events=0 backend=0
 -- 
 2.53.0
 
