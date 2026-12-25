@@ -4743,3 +4743,99 @@ and single-machine output parity.
   (`probe-pair-main.sh`, `prod-verify.sh`, `pair-residency.sh`,
   `pair-router.py`, the window scripts). That needs its own window and the
   user's go-ahead.
+
+## 2026-12-25 22:30-23:15 — DEEPSEEK AT 512K CONTEXT (user: "can we get context to 512k?", "ok, do it")
+
+### What changed
+- `gufo-ds41.service` serves 524,288 tokens per session, four sessions,
+  through the drop-in `/etc/systemd/system/gufo-ds41.service.d/55-context.conf`
+  (copy `/root/55-ds41-context.conf.524288`). It was applied with a reload
+  while the unit was inactive; production was not touched. The model's limit
+  is 1,048,576 (`deepseek41.context_length` in the GGUF); 65,536 is its
+  native length and RoPE scaling applies beyond it.
+- Why it fits: the engine sizes a session's state at about 0.9 GiB for the
+  full 1M context (`runtime/expert_store.cpp`). Measured: 1.6-1.8 GiB more
+  per rank than at 65,536 (device memory 104,046 and 109,669 MiB; host
+  memory available 13.4 and 9.9 GiB).
+- `pair-router.service`: the two 900 s waits are now 7,200 s
+  (`PAIR_ROUTER_UPSTREAM_TIMEOUT_S`, `PAIR_ROUTER_CLIENT_TIMEOUT_S`). A
+  buffered answer to a 512K prompt is six to seven minutes of prefill before
+  anything comes back. Router restarted; models untouched.
+
+### Measured, three parked windows (about 16, 8 and 12 min; production verified after each)
+- Load to ready 106-107 s at 512K, as at 65,536. `/v1/models` reports
+  `context_length` 524288. The greedy gold contents hash as before.
+- Prompts of documentation text found on this host, sized with the model's
+  tokenizer, five codes planted at 2, 25, 50, 75 and 98 % of the text and
+  checked present before sending (window `w9-needles`, the valid run):
+
+| Prompt tokens | Prefill | Speed | Codes found | Decode after that context | Drives read, rank 0 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 130,743 | 88 s | 1,480 tok/s | 5 of 5 | 35.5 tok/s | 14.6 GiB |
+| 523,961 | 394 s | 1,331 tok/s | 5 of 5 | 28.4 tok/s | 58.7 GiB |
+
+- Decode here is greedy with the drafter, thinking off, about 150 tokens.
+- The prompt cache at depth: the same prompt again restores whole (0 new
+  tokens, 0.4 s). A changed tail restores the first multiple of 8,192
+  (122,880 of 130,698; 516,096 of 523,917) and prefills about 7,800 tokens
+  in 5 s. Changing `reasoning_effort` changes the rendered prompt: nothing
+  was restored and the 128K prompt was prefilled again (129 s). Keep such
+  options constant across turns of a long conversation.
+- Thinking on (low effort) over the 128K prompt used 2,000 tokens of
+  reasoning and gave no answer within `max_tokens`; not pursued.
+
+### Two mistakes in my own test, corrected
+- Window `w7-context-512k` reported 2 of 3 codes at every depth, always the
+  one at 90 %. It was never in the text sent: the script planted the markers
+  and then trimmed the prompt from the end. Window `w8-needles` showed it:
+  the model found both markers present and answered "2" when asked how many
+  records there were. The script now trims first, plants five, and checks.
+  So the 261,730-token prompt of `w7` had 2 of 2 present; it was not rerun
+  with five.
+- Drive reads: `w7` summed the written-sectors field and printed zeros;
+  `w9` reads the right field on rank 0 only, because the peer's command was
+  mis-quoted. Both are fixed after the run; the peer's command was run by
+  hand once and is not yet exercised by the script.
+
+### Reasoning from earlier turns (user's question)
+- DeepSeek in gufo keeps thinking on with `high` effort by default. Earlier
+  assistant reasoning goes into the prompt only when the request carries
+  tools, or when `preserve_thinking` is set; otherwise each earlier turn is
+  rendered with an empty `<think></think>` (`chat_template.cpp`).
+- So the model does not need it for correctness. Plain chat does not need
+  old reasoning, which is also the DeepSeek API's practice. Tool-using
+  conversations keep it by default, which is what DeepSeek's recipe wants
+  for tool loops, as long as the client sends it back (`reasoning_content`
+  on chat completions, `thinking` blocks on `/v1/messages`).
+- To force it either way: `--preserve-thinking on|off|auto` on the server
+  (default `auto`) or `chat_template_kwargs.preserve_thinking` per request
+  on chat completions. It costs context: with tools present every earlier
+  turn's reasoning is kept, which matters at 512K.
+- Qwen Flash-Next preserves prior reasoning by default (its official
+  template); with preservation off, a new user turn removes the reasoning
+  of the preceding tool cycle.
+
+### Scripts
+- New: `ds41-long-context.py` and `ds41-long-context.sh` (the measurement
+  and its window), `ds41-needle-probe.py` (the follow-up on one prompt) and
+  `ds41-unit-window.sh` (a bounded window that runs one command on the unit
+  and restores production).
+- Evidence (gitignored): `evidence/ds41-probe/window-w7-context-512k.log`,
+  `window-w8-needles.log`, `window-w9-needles.log` and the JSONL each names.
+
+### State at 23:15
+- Production: gufo 0.45.0 (`83048da`) on both ranks, `gufo-prod` active,
+  `/ready` 200, smoke 7/7, the three gold hashes match.
+- `gufo-ds41` inactive, at 524,288. `pair-router` active with the 7,200 s
+  waits.
+
+### Rollback
+- Context: delete `55-context.conf` and run `systemctl daemon-reload`.
+- Router waits: set the two values back to 900 in
+  `/etc/systemd/system/pair-router.service` (and `scripts/pair-router.service`),
+  then restart the router.
+
+### Not tested
+- Tasks other than simple retrieval (one code per marker, thinking off), and
+  no comparison of the same task at shorter contexts. Thinking on at 512K.
+- More than two turns over a 512K prompt. The full 1M.

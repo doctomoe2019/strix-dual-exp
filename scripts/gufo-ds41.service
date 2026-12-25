@@ -7,7 +7,9 @@
 # the pair comes up on Qwen, and scripts/pair-residency.sh (called by
 # scripts/pair-router.py or by hand) switches models. The binary is
 # operational state: a drop-in sets it, as gufo-prod's 45-main-line.conf
-# does. See HANDOVER-TBSTREAM.md.
+# does. Production's context is set by its drop-in 55-context.conf (524288
+# since 2026-12-25); the value below is the file's default. See
+# HANDOVER-TBSTREAM.md.
 
 [Unit]
 Description=gufo DeepSeek V4.1 Flash 1214 on the TP=2 pair (guardian-supervised; swaps with gufo-prod)

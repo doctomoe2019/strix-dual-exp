@@ -18,6 +18,10 @@ Environment=PAIR_ROUTER_PORT=15010
 Environment=PAIR_ROUTER_BIND=0.0.0.0
 Environment=PAIR_ROUTER_IDLE_S=900
 Environment=PAIR_ROUTER_MAX_RESIDENCY_S=3600
+# Waits for a model, per socket operation. A buffered answer to a 512K-token
+# prompt is about ten minutes of prefill before anything comes back.
+Environment=PAIR_ROUTER_UPSTREAM_TIMEOUT_S=7200
+Environment=PAIR_ROUTER_CLIENT_TIMEOUT_S=7200
 # The swap command runs systemctl, ssh and curl as root.
 Environment=HOME=/root
 Restart=always
