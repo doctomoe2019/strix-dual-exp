@@ -4417,3 +4417,124 @@ is cold, so the first requests re-prefill.
 - Production soak continues; watch guardian log for rank exits, SLOW cycles and
   tbstream wedges. The earlier 8k prefill gap and cache-pressure canary behavior
   remain worth monitoring.
+
+## 2026-12-25 17:40-20:10 — DEEPSEEK V4.1 FLASH 1214 EVALUATED ON THE PAIR (user approved)
+
+### What ran
+- Model: DeepSeek-V4.1-Flash-1214, Unsloth `UD-Q2_K_XL` (gufo model ID
+  `deepseek41-q2`, pinned revision, 340.7 GB in 9 files) with Lucebox's DSpark
+  draft. DeepSeek's dated releases are 1017 and 1214; there is no 1204.
+- Engine: the production artifact gufo 0.45.0 (`83048da`) with
+  `--usb4-stream /dev/tbstream0`. No build and no code change: the release
+  binary already carries the model, and its pair uses the same
+  `CreatePairCommunicator` our series extends. Options under test:
+  `--context 65536`, 1 or 4 sessions, `--cache-ram-bytes 4294967296`, no disk
+  cache.
+- Files in `/models-ds41/deepseek41-q2` on both hosts, 318 GiB each. `gufo model
+  install` on strix1 verified every file's SHA-256 (340.69 GB in 59 min at
+  about 105 MB/s, as a rate-capped low-priority unit beside production). The
+  blobs were copied to strix2 over the Thunderbolt network at a limited rate,
+  the store materialised there without a second download, and each copied blob
+  was hashed against its own name.
+- Four parked windows, about 42 min with production down: DSpark with 1 and 4
+  sessions, a faithful replay of the first, and plain decoding
+  (`--speculative off`). Each ended with production back and verified: `/ready`
+  200 from the gufo-prod unit, smoke 7/7 and the three gold hashes
+  (`scripts/prod-verify.sh`). Load to ready: 264 s at the first start (3.5 min
+  of it the pair's one-time hashing of all model files), 99-108 s after.
+- Evidence (gitignored): `evidence/ds41-probe/`, starting with `SUMMARY.md`.
+- gufo upstream at the time: no release newer than `v0.45.0`; `main` 39 commits
+  ahead, unreleased. `1beba5d4` (perf(deepseek41flash): expert routing) is not
+  in the binary tested. Fetched only; nothing applied.
+
+### Results, one user (thinking off, greedy)
+- Decode, 8 chat prompts: DSpark median 41.2 tok/s (36-56, drafts accepted
+  67-68%); plain 23.3 (23-29). The battery's d1 prompts: 42.4 and 41.1 with
+  1 session, 36.4 with 4; plain 28.0. Qwen production: 68.0. Upstream's pair:
+  plain 27.0, DSpark 44.4.
+- Repetitive text: 108 tok/s with DSpark (Qwen production: 216). After 6K-36K
+  tokens of restored context: 38-44 (DSpark), 27-28 (plain).
+- Prefill of unseen text: 2.8K prompt 1,192-1,422 tok/s; 8K 1,417-1,598; 28K
+  1,747-1,890 (plain 1,764-1,845). The production canary prompt is 5.2K tokens
+  on this tokenizer (8.2K on Qwen's): 1,908-1,916 tok/s against production's
+  1,984. 2K new tokens after a restored 4K-33K prefix: 1,214-1,383 (upstream:
+  1,464-1,670).
+- Memory: 93.19 GiB of weights per rank; device memory about 100 GiB (rank 0)
+  and 105 GiB (rank 1, which hosts the 5.4 GiB drafter) of a 120 GiB pool; 11-17
+  GiB of host memory free. It cannot run beside Qwen3.8-Flash-Next.
+- Output is deterministic on the pair: gold contents r1-0
+  `f51906043f753552`, r1-1 `9a2cafecc3673bf0`, r2-0 `d265daf817d3831e` are
+  identical across three separate starts with 1 and 4 sessions.
+
+### Correctness
+- Smoke with thinking off 6/7; tool call, image input, JSON schema, chunked
+  upload with 100-continue and `/v1/messages` pass. Chat completions with
+  thinking on pass with DSpark and plain: greedy, temperature 1.0, low effort
+  and streamed. DSpark's greedy output equals plain decoding's.
+- DEFECT: `/v1/messages` with thinking on returns HTTP 500, `first-token
+  preview disagrees with decoding`, when DSpark is on. In the engine, a
+  multi-token first step that waits for the prompt snapshot publishes a preview
+  of the first token drawn from the prefill step's logits
+  (`PreviewFirstToken`); a later step throws unless decoding produced the same
+  token, and at the start of a reasoning trace two candidates are close enough
+  to swap. Only the Anthropic-style route needs that preview. Upstream `main`
+  has changed neither piece since `v0.45.0`. Until it is fixed, use the
+  OpenAI-compatible routes, or disable thinking on `/v1/messages`, or run
+  without the drafter.
+
+### Two performance limits
+- Prefill of unseen text is bound by the NVMe, not the GPU. Each rank reads
+  80-95 KiB from its own SSD per prompt token: about 21 of the 24 Engram rows
+  looked up per token are uncached, one 4 KiB page each. In steady state the
+  drives run at 100% busy, 52,000-65,000 reads/s at about 0.5 ms each. After a
+  minute idle they need several seconds to reach that rate (4,000-10,000
+  reads/s at 3.5-5.6 ms), and the first prompt then prefills 3-4 times slower:
+  456 tok/s for 2.8K tokens and 304-472 for 1.5K, observed three times. A first
+  prefill that followed 18 s of decoding alone instead of an idle minute was
+  also slow, 625 tok/s.
+- Not explained: in the first window four consecutive unseen prompts prefilled
+  at 295-505 tok/s for 95 s, recovering inside the fifth. A faithful replay
+  under per-second samplers did not reproduce it, and 33 other large prompts
+  ran at 1,192-1,899 tok/s. Ruled out: idle before the prompt, transparent
+  hugepages. Not ruled out: heat (that window was not sampled) and the RAM
+  cache, whose ledger was growing during exactly those requests.
+- Concurrent requests gain nothing: 2 and 4 requests at once give 40.6 and
+  37.5 tok/s in total with DSpark, 28.7 and 28.0 plain, each request taking
+  its turn at single-stream speed. The DeepSeek runner offers no batched decode
+  plan on a pair (`runner.cpp`: `width <= (tp() ? 1 : 8)`, since #2099,
+  unchanged on upstream `main`), so the scheduler advances requests one after
+  another. Upstream's internal benchmarks report near-linear scaling to 8 users
+  on its RDMA pair (106 plain, 137 DSpark at 4 users); how that arises with
+  only a serial plan is not established. Qwen's engine does offer batched plans
+  on a pair.
+
+### Not tested
+Contexts beyond about 36K tokens, image understanding beyond one solid colour,
+more than 4 sessions, a disk cache, the `UD-IQ2_XXS` and 1017 builds, a soak,
+and single-machine output parity.
+
+### Scripts and cleanup
+- New in `scripts/`: `ds41-window.sh` (park, start, checks, restore from an
+  EXIT trap; run detached with `systemd-run`), `ds41-battery.py` (the battery
+  under another model name), `ds41-depth.py` (prefill, depth, concurrent
+  requests, per-rank SSD reads), `ds41-think.py` (thinking on, streamed,
+  `/v1/messages`), `ds41-sampler.py` (one line a second per rank) and
+  `prod-verify.sh` (the end-of-window proof).
+- `probe-pair-main.sh` gained opt-in `MAIN_SERVE_ARGS`, `EV` and `READY_POLLS`;
+  `main-probe-smoke.py` gained `--reasoning-effort`. Qwen defaults unchanged.
+- Probe token files removed from both hosts; helper files removed from strix2;
+  transient units gone. `/models-ds41` (318 GiB per host) is kept.
+- Production after the last window: 0.45.0 (`83048da`) on both ranks, `/ready`
+  200, smoke 7/7, gold hashes match; no gufo upstream or fork push occurred.
+
+### Open
+- Deployment is the user's decision. Options: keep Qwen3.8-Flash-Next (faster
+  decode, 68 against 41 tok/s), switch the pair to DeepSeek, or swap on demand
+  (about 100 s to ready in the later starts). The drafter defect on
+  `/v1/messages` and the lack of multi-user throughput argue for care with
+  agent workloads that call tools in parallel.
+- Worth reporting to gufo upstream with the user's agreement: the
+  `/v1/messages` preview failure, and the question of multi-user scaling on a
+  pair.
+- The same NVMe wake-up latency was seen once on Qwen production after a pause;
+  it is a candidate for the aged-cache canary slowdown and was not pursued.

@@ -5,7 +5,11 @@ Each check answers PASS or FAIL with the evidence beside it, and every raw
 response is kept under the evidence directory. Requests are small and
 sequential, so the whole run takes about a minute.
 
-Usage: main-probe-smoke.py --port 15005 [--model NAME] [--out DIR]
+Usage: main-probe-smoke.py --port 15005 [--model NAME] [--reasoning-effort LEVEL] [--out DIR]
+
+--reasoning-effort adds that effort to every /v1/chat/completions body. A
+model that thinks before it answers (DeepSeek V4.1 Flash) needs "none" here,
+or a short max_tokens can end inside its reasoning.
 """
 
 import argparse
@@ -34,10 +38,18 @@ def red_png(size=96):
 
 
 class Smoke:
-    def __init__(self, port, model, out):
+    def __init__(self, port, model, out, reasoning_effort=None):
         self.port, self.model, self.out = port, model, out
+        self.reasoning_effort = reasoning_effort
         self.results = []
         self.count = 0
+
+    def with_effort(self, path, body):
+        """The chat route takes reasoning_effort; other routes keep their body."""
+        if (self.reasoning_effort and path == "/v1/chat/completions"
+                and isinstance(body, dict) and "reasoning_effort" not in body):
+            return dict(body, reasoning_effort=self.reasoning_effort)
+        return body
 
     def keep(self, name, obj):
         self.count += 1
@@ -46,6 +58,7 @@ class Smoke:
             file.write("\n")
 
     def post(self, path, body, timeout=300):
+        body = self.with_effort(path, body)
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         started = time.time()
         conn.request("POST", path, json.dumps(body).encode(),
@@ -172,9 +185,10 @@ class Smoke:
     def chunked(self):
         """Transfer-Encoding: chunked with Expect: 100-continue, on a raw
         socket so the interim response is observed rather than assumed."""
-        payload = json.dumps({"model": self.model, "temperature": 0, "max_tokens": 512,
-                              "messages": [{"role": "user", "content":
-                                            "What is 6*7? Reply with only the number."}]}).encode()
+        payload = json.dumps(self.with_effort("/v1/chat/completions", {
+            "model": self.model, "temperature": 0, "max_tokens": 512,
+            "messages": [{"role": "user", "content":
+                          "What is 6*7? Reply with only the number."}]})).encode()
         with socket.create_connection(("127.0.0.1", self.port), timeout=120) as sock:
             head = ("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                     "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
@@ -226,10 +240,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=15005)
     parser.add_argument("--model", default="Qwen3.8-Flash-Next")
+    parser.add_argument("--reasoning-effort", default=None,
+                        help="add this reasoning_effort to chat request bodies")
     parser.add_argument("--out", default="/root/strix-dual-exp/evidence/main-probe/smoke")
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
-    return Smoke(args.port, args.model, args.out).run()
+    return Smoke(args.port, args.model, args.out, args.reasoning_effort).run()
 
 
 if __name__ == "__main__":

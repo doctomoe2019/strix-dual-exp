@@ -16,18 +16,23 @@
 #   MAIN_TOKEN       the pair's token file (default /root/gufo-main-tp.token),
 #                    created here and mirrored to the peer with identical bytes
 #   MAIN_EXTRA_ARGS  appended to both ranks, word-split
+#   MAIN_SERVE_ARGS  when set, the whole `llm ...` argument string for both
+#                    ranks (another model on the same pair); it replaces the
+#                    Qwen arguments, MAIN_CACHE_DIR and MAIN_EXTRA_ARGS
+#   EV               evidence directory (default .../evidence/main-probe)
+#   READY_POLLS      start() /ready polls, 3 s apart (default 120)
 set -u
 . /root/strix-dual-exp/scripts/env.sh
 : "${HOST_A:=hostA}" "${HOST_B:=hostB}" "${TBNET_BASE:=10.0.0}"
 : "${PAIR_PORT:=15005}" "${MAIN_CACHE_DIR:=/root/gufo-cache-main}"
 : "${MAIN_TOKEN:=/root/gufo-main-tp.token}"
-: "${MAIN_BIND_PORT:=18515}"
+: "${MAIN_BIND_PORT:=18515}" "${READY_POLLS:=120}"
+: "${EV:=/root/strix-dual-exp/evidence/main-probe}"
 BIN="${BIN:-$(readlink -f /root/gufo-main/result-main/bin/gufo 2>/dev/null)}"
 MODEL=/models-ple-ab/Qwen3.8-Flash-Next-UD-Q5_K_XL-00001-of-00006.gguf
 MTP=/models/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf
 MMPROJ=/models-ple-ab/mmproj-BF16.gguf
 PROD_PORT=15003
-EV=/root/strix-dual-exp/evidence/main-probe
 STATE=/tmp/opencode/ple-p3-pair
 REMOTE_LOGS=/root/main-probe
 # Production and candidate ranks have `serve` before `llm`, but rank 0 may
@@ -109,6 +114,11 @@ restore() {
 }
 
 args() {
+  # Another model on the same pair: the caller supplies the whole `llm` string.
+  if [ -n "${MAIN_SERVE_ARGS:-}" ]; then
+    echo "$MAIN_SERVE_ARGS"
+    return
+  fi
   echo "llm --model $MODEL --speculative mtp --mtp-model $MTP --mmproj $MMPROJ \
  --context 262144 --sessions 4 --served-model-name Qwen3.8-Flash-Next \
  --cache-disk $MAIN_CACHE_DIR --cache-disk-bytes 274877906944 \
@@ -182,7 +192,7 @@ start() {
   cp "$STATE/rank0-$tag.pid" "$STATE/rank0.pid"
   log "rank1 pid $(cat "$STATE/rank1-$tag.pid") on $HOST_B, rank0 pid $(cat "$STATE/rank0-$tag.pid")"
   local t body
-  for t in $(seq 1 120); do
+  for t in $(seq 1 "$READY_POLLS"); do
     body=$(curl -s -m 5 "http://127.0.0.1:$PAIR_PORT/ready" 2>/dev/null)
     case "$body" in *'"ready"'*) log "READY after ~$((t*3))s (tag=$tag)"; return 0 ;; esac
     if ! kill -0 "$(cat "$STATE/rank0-$tag.pid")" 2>/dev/null; then
