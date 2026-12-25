@@ -13,6 +13,8 @@
 #   PAIR_UNIT_QWEN, PAIR_UNIT_DS41, PAIR_PORT_QWEN, PAIR_PORT_DS41,
 #   PAIR_MODEL_QWEN, PAIR_MODEL_DS41, PAIR_MODEL_PATH_QWEN, PAIR_MODEL_PATH_DS41
 #   (a test substitutes other units)
+#   PAIR_ROUTER_PORT  when pair-router listens there, it is told what the pair
+#   holds as every swap ends (default 15010)
 # pair-router.py calls this; scripts/pair-drill.sh exercises it.
 set -u
 set -o pipefail
@@ -26,7 +28,7 @@ _dir=$(dirname "$(readlink -f "$0")")
 : "${PAIR_MODEL_QWEN:=Qwen3.8-Flash-Next}" "${PAIR_MODEL_DS41:=DeepSeek-V4.1-Flash-1214}"
 : "${PAIR_MODEL_PATH_QWEN:=/models-ple-ab/Qwen3.8-Flash-Next-UD-Q5_K_XL-00001-of-00006.gguf}"
 : "${PAIR_MODEL_PATH_DS41:=/models-ds41/deepseek41-q2/UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf}"
-: "${FALLBACK_S:=300}"
+: "${FALLBACK_S:=300}" "${PAIR_ROUTER_PORT:=15010}"
 LOG=${PAIR_RESIDENCY_LOG:-$_dir/../evidence/pair-residency.log}
 # A model's rank processes are told apart by the model file on their command
 # line: rank 0's unit names its cgroup here, but rank 1 is started over ssh
@@ -34,6 +36,18 @@ LOG=${PAIR_RESIDENCY_LOG:-$_dir/../evidence/pair-residency.log}
 
 mkdir -p "$(dirname "$LOG")"
 log() { echo "[$(date '+%F %T%z')] $*" | tee -a "$LOG" >&2; }
+
+# Tell pair-router what the pair holds now, when it runs: a swap made outside
+# it (by hand, a drill, a window) would otherwise be noticed only by the
+# router's next request failing.
+notify_router() {
+  curl -s -m 10 -o /dev/null -X POST "http://127.0.0.1:$PAIR_ROUTER_PORT/pair/rediscover" \
+    2>/dev/null || true
+}
+finish() { # STATUS: how every swap ends
+  notify_router
+  exit "$1"
+}
 
 unit_of() { [ "$1" = qwen ] && echo "$PAIR_UNIT_QWEN" || echo "$PAIR_UNIT_DS41"; }
 port_of() { [ "$1" = qwen ] && echo "$PAIR_PORT_QWEN" || echo "$PAIR_PORT_DS41"; }
@@ -121,15 +135,15 @@ stop_target() { # KEY
 
 swap() { # KEY
   local key=$1 other unit t0 rc
-  if [ "$(resident)" = "$key" ]; then log "$key already resident"; exit 0; fi
+  if [ "$(resident)" = "$key" ]; then log "$key already resident"; finish 0; fi
   other=$(other_of "$key"); unit=$(unit_of "$key")
   t0=$(date +%s)
-  stop_target "$other" || exit 2
+  stop_target "$other" || finish 2
   log "swap -> $key: systemctl start $unit"
   systemctl start "$unit" || { log "ERROR: systemctl start $unit failed"; rc=1; }
   if [ "${rc:-0}" = 0 ] && wait_ready "$key"; then
     log "swap -> $key ready in $(( $(date +%s) - t0 )) s"
-    exit 0
+    finish 0
   fi
   log "ERROR: $key never became ready in ${READY_S}s; stopping it"
   systemctl stop "$unit" 2>/dev/null || true
@@ -139,11 +153,11 @@ swap() { # KEY
     systemctl start "$PAIR_UNIT_QWEN" || true
     if wait_ready qwen "$FALLBACK_S"; then
       log "fallback -> qwen ready in $(( $(date +%s) - t0 )) s (exit 1: $key failed)"
-      exit 1
+      finish 1
     fi
   fi
   log "CRITICAL: neither model is ready (exit 2); run $0 qwen"
-  exit 2
+  finish 2
 }
 
 status() {

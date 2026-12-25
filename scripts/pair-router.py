@@ -26,8 +26,13 @@ here starts a model on its own: a unit that fails is left to its guardian and
 to the swap command's fallback.
 
 Routes the router answers itself: GET /v1/models (both models, with the one
-in residence marked) and GET /pair/status (its state). WebSocket upgrades are
-refused with 501; the model's own port serves them.
+in residence marked), GET /pair/status (its state) and, from this host only,
+POST /pair/rediscover (look again at what answers /ready; the swap command
+calls it when it ends, so a swap made outside the router does not leave it
+with a stale idea). A request that named no model is sent once more, without
+a failure, when the model it was sent to does not answer and another one is
+in residence. WebSocket upgrades are refused with 501; the model's own port
+serves them.
 
 Usage: pair-router.py [--port N] [--check]
   Environment, with defaults:
@@ -299,6 +304,10 @@ class Residency:
                          self.cfg.default, status, tail)
 
     # ---- requests
+    def current(self):
+        with self.cond:
+            return self.resident
+
     def acquire(self, key):
         """Reserve `key` for one request: (True, None) or (False, retry_after)."""
         cfg = self.cfg
@@ -490,10 +499,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_models()
         if self.command == "GET" and route == "/pair/status":
             return self.send_json(200, state.snapshot())
+        if self.command == "POST" and route == "/pair/rediscover":
+            if self.client_address[0] not in ("127.0.0.1", "::1"):
+                return self.refuse(403, "loopback_only",
+                                   "this route is for the swap command on this host")
+            state.discover()
+            return self.send_json(200, {"resident": state.current()})
         key, body = self.target_for(body)
-        if key is None:
-            with state.cond:
-                key = state.resident or cfg.default
+        named = key is not None
+        if not named:
+            key = state.current() or cfg.default
         ok, why = state.acquire(key)
         if not ok:
             if why == "put-away":
@@ -508,11 +523,30 @@ class Handler(BaseHTTPRequestHandler):
                                f"the swap to {cfg.targets[key].model} did not finish "
                                f"within {int(cfg.hold_s)}s", cfg.retry_after_s)
         try:
-            self.forward(key, body)
+            outcome = self.forward(key, body)
         finally:
             state.release(key)
+        if outcome != "unavailable":
+            return
+        # The model did not answer and forward() looked again. A request
+        # that named no model goes once more to whatever is in residence
+        # now: the router's idea was stale (a swap made outside it).
+        again = state.current() if not named else None
+        if again is not None and again != key:
+            ok, _ = state.acquire(again)
+            if ok:
+                try:
+                    outcome = self.forward(again, body)
+                finally:
+                    state.release(again)
+                if outcome != "unavailable":
+                    return
+        self.refuse(503, "upstream_unavailable",
+                    f"{cfg.targets[key].model} is not answering (loading or restarting)", 5)
 
     def forward(self, key, body):
+        """Relay the request and answer the client, or answer nothing and
+        return "unavailable" when the model's port did not answer."""
         cfg, state, target = self.server.cfg, self.server.state, self.server.cfg.targets[key]
         headers = [(name, value) for name, value in self.headers.items()
                    if name.lower() not in HOP_BY_HOP
@@ -530,8 +564,7 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, http.client.HTTPException):
             conn.close()
             state.upstream_lost(key)
-            return self.refuse(503, "upstream_unavailable",
-                               f"{target.model} is not answering (loading or restarting)", 5)
+            return "unavailable"
         try:
             had_length = response.length is not None
             self.send_response(response.status, response.reason)

@@ -3,10 +3,12 @@
 
 Two fake-text-server.py processes stand in for the pair's two models and a
 stand-in for pair-residency.sh (this file, called with --swap) switches them:
-it stops the running fake, starts the other, and waits for its /ready. The
-scenarios cover plain forwarding, the swap on request, requests that arrive
-during a swap, streaming, drain, the idle and max-residency returns, a failed
-swap, chunked uploads with 100-continue, and the router's own routes.
+it stops the running fake, starts the other, waits for its /ready and, like
+the real command, tells the router what holds (FAKE_NO_NOTIFY=1 leaves that
+out). The scenarios cover plain forwarding, the swap on request, requests
+that arrive during a swap, streaming, drain, the idle and max-residency
+returns, a failed swap, chunked uploads with 100-continue, a swap made
+outside the router, and the router's own routes.
 
 Usage: pair-router-selftest.py [--port N] [--keep]
   --port N   the router's port for the test (default 18990); the fakes take
@@ -60,6 +62,10 @@ def fake_swap(target):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/ready", timeout=1) as r:
                 if r.status == 200:
                     print(f"fake swap -> {target}: ready", file=sys.stderr)
+                    if not os.environ.get("FAKE_NO_NOTIFY"):
+                        urllib.request.urlopen(urllib.request.Request(
+                            f"http://127.0.0.1:{os.environ['FAKE_ROUTER_PORT']}/pair/rediscover",
+                            data=b"", method="POST"), timeout=10)
                     return 0
         except Exception:  # noqa: BLE001
             pass
@@ -213,7 +219,7 @@ def main() -> int:
             "PAIR_ROUTER_SWAP_TIMEOUT_S": "60", "PAIR_ROUTER_RETRY_AFTER_S": "7",
             "PAIR_ROUTER_POLL_S": "0.5", "PAIR_ROUTER_CLIENT_TIMEOUT_S": "30",
             "FAKE_CONTROL": control, "FAKE_QWEN_PORT": str(qwen_port),
-            "FAKE_DS41_PORT": str(ds41_port),
+            "FAKE_DS41_PORT": str(ds41_port), "FAKE_ROUTER_PORT": str(router_port),
         })
         for key, value in policy.items():
             env["PAIR_ROUTER_" + key] = str(value)
@@ -372,6 +378,36 @@ def main() -> int:
         code, body, _, _ = get(R, "/ready")
         check("GET /ready is the resident model's", code == 200 and body.get("model") == MODELS["ds41"],
               str(body))
+
+        # A swap made outside the router, as by hand or by a window script,
+        # without the command's notice: the router's idea is stale.
+        env = router_env()
+        env["FAKE_NO_NOTIFY"] = "1"
+        subprocess.run([sys.executable, os.path.abspath(__file__), "--swap", "qwen"],
+                       env=env, check=False)
+        stale = status(R)["resident"] == "ds41"
+        code, body, _, _ = get(R, "/ready")
+        check("a swap outside the router: /ready succeeds on the first request",
+              stale and code == 200 and body.get("model") == MODELS["qwen"],
+              f"router held {'ds41 (stale)' if stale else 'something else'}; {code} {body}")
+        code, body, _, secs = post(R, "/v1/chat/completions", chat(MODELS["ds41"]), timeout=60)
+        check("a request for the other model still swaps", code == 200
+              and MODELS["ds41"] in content(body), f"{code} in {secs:.1f}s")
+        subprocess.run([sys.executable, os.path.abspath(__file__), "--swap", "qwen"],
+                       env=router_env(), check=False)
+        check("the swap command's notice: the router knows at once, no request",
+              status(R)["resident"] == "qwen", f"resident={status(R)['resident']}")
+        conn = http.client.HTTPConnection("127.0.0.1", R, timeout=10)
+        conn.request("POST", "/pair/rediscover")
+        resp = conn.getresponse()
+        data = json.loads(resp.read() or b"{}")
+        check("POST /pair/rediscover answers from this host", resp.status == 200
+              and data.get("resident") == "qwen", f"{resp.status} {data}")
+        conn.request("GET", "/pair/rediscover")
+        resp = conn.getresponse()
+        resp.read()
+        check("only POST looks again", resp.status == 404, str(resp.status))
+        conn.close()
 
         # Max residency: with the idle time far off, four seconds of residence
         # end at the first moment nothing is in flight.

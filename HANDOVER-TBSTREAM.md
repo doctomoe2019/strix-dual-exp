@@ -4839,3 +4839,31 @@ and single-machine output parity.
 - Tasks other than simple retrieval (one code per marker, thinking off), and
   no comparison of the same task at shorter contexts. Thinking on at 512K.
 - More than two turns over a 512K prompt. The full 1M.
+
+## 2026-12-25 23:15-23:30 — PAIR-ROUTER LEARNS OF SWAPS MADE OUTSIDE IT
+
+### What was wrong
+- The three windows above each returned to Qwen through
+  `pair-residency.sh`, outside the router. The router still held ds41 in
+  residence, and the first request through 15010 (`/ready`, in my own final
+  check) got a 503 `upstream_unavailable` before the router corrected
+  itself. That was the documented limitation: a swap made outside the router
+  was noticed only by the next request failing. With window scripts and
+  manual swaps part of normal use, it had to go.
+
+### The fix
+- `pair-residency.sh` ends every swap, on every exit path, by telling the
+  router: `POST /pair/rediscover` on `PAIR_ROUTER_PORT` (default 15010).
+- The router answers that route from this host only (403 from anywhere
+  else) and looks again at what answers `/ready`.
+- A request that named no model, sent to a model that does not answer, is
+  sent once more to whatever is in residence, with no failed response in
+  between; 503 only when nothing else answers. A request that names its
+  model already healed itself through the swap command's "already resident".
+- Verified: `pair-router-selftest.py` 26/26 three times, with two new
+  scenarios (an outside swap without the notice: `/ready` succeeds on the
+  first request; with the notice: the router knows with no request at all).
+  Live: the route answers `{"resident": "qwen"}` and a no-op swap with the
+  router running ends 0.
+- The router was restarted twice for the new code; the models were not
+  touched. Production verified before and after.
