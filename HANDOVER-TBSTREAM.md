@@ -4940,3 +4940,118 @@ and single-machine output parity.
 - `scripts/pair-default.sh qwen` sets the router default, the boot units
   and the model in residence back to Qwen in one command, verified (a swap
   of about 80 s when DeepSeek is up).
+
+## 2026-12-26 13:45-15:20 — HARDWARE CHECKS ON THE PAIR, AND THE INTERRUPT CPUS (user: "do the hardware checks now", "check the new leads")
+
+### Why
+- Upstream's experiment log for the model
+  (`docs/internal/models/deepseek-v4.1-flash/EXPERIMENTS.md` on main, section
+  "TP=2 pair") names two machine-side causes for a slower pair: one host held
+  at a lower power ceiling by its firmware, and the other host losing the
+  Engram table's pages from its page cache. A third, retained item moves the
+  process off the CPUs that take the transport's interrupts, which gave 9%
+  faster plain decode and 5% with DSpark on upstream's RDMA pair. The tbstream
+  build does not do it.
+- Everything below was measured with DeepSeek in residence, by reading and by
+  ordinary requests; nothing was parked, and no setting was changed.
+
+### The machines
+- Identical: MS-S1 MAX 1.0, BIOS 1.11 of 28 Aug 2026, microcode 0xb700037,
+  kernel 7.3.0-23, amd_pstate active, governor powersave with EPP
+  balance_performance, boost on, SCLK up to 2900 MHz, no platform profile
+  exposed by the firmware. The same SSD on both (Kingston OM8TAP4, firmware
+  P4ER3B31), scheduler none, read_ahead 128 KiB. Idle: about 17 W, 26-36 °C.
+- Under one request (59K-token prefill in 29 s, then 4,000 tokens, 155 s),
+  sampled every two seconds on both hosts:
+
+| | Rank 0 | Rank 1 |
+| --- | --- | --- |
+| SoC power, prefill | 118-122 W | 133-138 W |
+| SoC power, decode | 90-99 W | 126-133 W |
+| GPU temperature, median and peak | 62, 73 °C | 78, 84 °C |
+| GPU clock, lowest reported | 2,867 MHz | 2,764 MHz |
+| GPU load in decode | about 91% | 99-100% |
+
+- Neither host is held at a low ceiling: rank 0 reaches 122 W when asked to.
+  Rank 1 sets the pace in decode: the DSpark drafter (5.4 GiB) was placed
+  there at load, on a headroom of 26.55 against 26.35 GB, and rank 0 waits
+  about 9% of each cycle. Rank 1 draws 12-16 W more for the same prefill work
+  and runs hotter (2-11 °C in prefill, up to 24 °C in decode); that is the
+  two chips or a BIOS setup value the OS does not show, not a setting in the
+  OS.
+- No heat-soak slowdown in practice: over this morning's 36 requests at
+  100-210K of context (09:30-11:16), decode tok/s per 1% of draft acceptance
+  had median 0.534 in the first half and 0.538 in the second.
+- Not covered: more than a few minutes of continuous load, and the BIOS setup
+  values themselves.
+
+### The Engram table
+- It is shard 7, 125.89 GiB. In page cache: 11.5 GiB on rank 0 and 8.3 GiB on
+  rank 1, which has the drafter.
+- Each rank reads about 22 rows per token, 4 KiB each (the shard is opened
+  with `POSIX_FADV_RANDOM`, so there is no readahead to waste). A 63K-token
+  request cost each SSD about 400,000 reads, 1.6 GiB, while prefill ran at
+  2,030 tok/s. The SSD is not the limit.
+- The page cache matters to cold prompts only: the first prompt after this
+  morning's load ran at 681 tok/s and its repeat at 1,406 (5.2K tokens).
+- Memory is healthy on both ranks: host pages pin (the RAM cache's
+  `long_term_pinned_bytes` is set at load), memlock is unlimited, no cgroup
+  memory limit, swap unused.
+
+### Where the time goes
+- From this morning's requests (median decode tok/s, 200+ generated tokens):
+  below 10K of context 87.8, 10-50K 48.1, 50-100K 43.3, 100-200K 42.2, with
+  draft acceptance 96%, 79%, 77%, 76%. This is the decode-at-depth cost that
+  upstream's log calls inherent (the indexer and the sparse attention read
+  more rows per token). No machine setting moves it.
+
+### Interrupt CPUs: no effect
+- The link's interrupts (controller 0000:67:00.0, four vectors) land on CPUs
+  5, 6, 23 and 24 on rank 0 and on 1, 2, 23 and 24 on rank 1. Both serve
+  processes run on all 32 CPUs, and in decode a busy thread does sit on an
+  interrupt CPU (CPU 5 on rank 0, CPU 1 on rank 1), which is the condition
+  upstream's fix removes.
+- The test is `evidence/ds41-probe/affinity-test.sh` with
+  `affinity-req.py` (local, gitignored). It alternates arm A, every CPU,
+  with arm B, every CPU but those four and their thread siblings on both
+  ranks. Each placement is read back from the kernel; every thread's mask is
+  captured first and restored on exit; the default model is verified last.
+  It refuses to start while the model is in use.
+- Run a2 (15:11-15:17), six runs per arm:
+  - Decode, a fixed cached 28.9K prompt, greedy, 1,200 tokens: A 34.87,
+    34.84, 34.85 tok/s; B 34.87, 34.87, 34.88. In both arms a cycle's median
+    is 50 ms, its 90th percentile 58 ms and the slowest 86 ms, with no cycle
+    above three times the median, and every run gives the same output hash.
+  - Prefill, a new 17K prompt each run: A 1,916, 1,474, 1,931 tok/s; B 1,919,
+    1,698, 1,937. Medians 1,916 against 1,919. The third and fourth runs were
+    slow in both arms; the cause was not looked for.
+- Result: +0.1% on decode and +0.2% on prefill, inside the noise. For the
+  tbstream transport the placement does not matter; nothing to change.
+- Run a1 stopped at its own first placement check on a fault in the check;
+  it restored both processes and verified. The test requests freed 4 MiB from
+  the prompt cache in all, about 0.35 MiB per cold prompt.
+
+### Upstream, as of 13:40
+- No open PR aims at DeepSeek V4.1 Flash speed. Merged since the base 0.45.0:
+  #2543 (router kernel for 2-32 tokens at once, a few microseconds per layer),
+  #2452 (decode prefetch for experts streamed from a drive: inert on the
+  pair, whose experts are resident) and #2562 (a DSpark draft batch as one
+  launch: fixes a race with four or more sessions drafting at once, no speed
+  change; worth having at the next move to main). #2531 honours
+  `--stream-experts=false` again; #2592 warns when host memory cannot be
+  pinned. Main is 71 commits ahead of the base, with the text scheduler and
+  request path moved to Rust (#2517, #2561, #2590) and no new release yet.
+- Nothing upstream touches `runtime/v41_session.cpp`, so `137b9d35` should
+  carry over at that move; #2562 changes neighbouring DSpark files, so the
+  sampled-request matrix should be re-run in the parked window.
+- Open PR #2032 adds a `/dev/tbstream*` communicator for the Qwen4 engine on
+  the same platform paths as the three local tbstream commits: a conflict to
+  expect at the rebase if it merges.
+- Issue #2534 (25 Dec) reports the first-token defect on a pair with 0.45.0;
+  a second user traced it to #2162 and found `top_p 0.95` a workaround. No
+  maintainer reply and no PR. Not answered upstream (the user's standing
+  instruction); the local fix is the only tested one.
+
+### State at 15:20
+- Unchanged: DeepSeek in residence (NRestarts 0), both processes on every
+  CPU, router default ds41, verified after each window.
