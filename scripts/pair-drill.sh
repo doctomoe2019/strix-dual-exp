@@ -1,25 +1,29 @@
 #!/usr/bin/env bash
-# Drill of the model swap on the real pair: gufo-ds41 as a supervised unit,
-# the residency command, and pair-router on its port. It ends with Qwen in
-# residence and production verified, whatever happens (EXIT trap).
+# Drill of the model swap on the real pair, for whichever model is the
+# default: the other model through the swap command, the conflict between
+# the units, pair-router, the failure path, and recovery from a lost rank.
+# It ends with the default model in residence and verified, whatever happens
+# (EXIT trap).
 #
-# Before running: install scripts/gufo-ds41.service and its binary drop-in
-# (SERVE_BIN = the patched output) and daemon-reload. Production is served by
-# gufo-prod and ready. pair-router.service is not running (the drill starts
-# the router itself, with a short idle time). Run detached:
+# Every step but the first takes the model in residence away for a while
+# (about 15 minutes for all of them), so run it in a quiet period. The
+# production router keeps running and is told of each swap; the router step
+# runs a second router on 15110 with a short idle time. Run detached:
 #   systemd-run --unit=pair-drill --setenv=HOME=/root \
 #     /bin/bash scripts/pair-drill.sh TAG [STEP...]
 # Steps (default: all):
-#   unit      swap qwen -> ds41 with pair-residency.sh; smoke 7/7 and the
-#             sampled matrix on 15005 (the unit serves the patched binary)
-#   conflict  systemctl start gufo-prod while ds41 is active: the conflict
-#             stops gufo-ds41 (declared on both units); production verifies
-#   router    through pair-router (port 15010, idle 60 s for the drill): a
-#             DeepSeek request waits through the swap and is served, a stream
-#             too; the pair returns to Qwen after the idle time; a Qwen
-#             request is served at once
+#   other     swap to the other model with pair-residency.sh; verify it
+#             (smoke 7/7, its three gold hashes)
+#   conflict  systemctl start the default's unit while the other is active:
+#             the conflict stops the other (declared on both units); verify
+#             the default
+#   router    through the drill router: a request for the other model waits
+#             through the swap and is served, a stream too; the pair returns
+#             to the default after the idle time
 #   fallback  the failure path: a swap to a unit that never serves ends with
-#             Qwen back and exit status 1
+#             the default back and exit status 1
+#   rankloss  SIGKILL on rank 1 of the default's pair: the guardian restarts
+#             it; the kernel log, the link and the kernel baseline are checked
 set -u
 set -o pipefail
 export HOME=/root
@@ -27,48 +31,61 @@ export HOME=/root
 S=/root/strix-dual-exp/scripts
 EV=/root/strix-dual-exp/evidence/ds41-probe
 TAG=${1:?tag}; shift
-STEPS=("$@"); [ ${#STEPS[@]} -gt 0 ] || STEPS=(unit conflict router fallback)
-QWEN=Qwen3.8-Flash-Next
-DS41=DeepSeek-V4.1-Flash-1214
-ROUTER_PORT=15010
-DUMMY=gufo-ds41-drill-dummy.service
+STEPS=("$@"); [ ${#STEPS[@]} -gt 0 ] || STEPS=(other conflict router fallback rankloss)
+R=$S/pair-residency.sh
+DEF=$("$R" default 2>/dev/null || echo qwen)
+OTH=$("$R" other "$DEF")
+ROUTER_PORT=15110
+DUMMY=pair-drill-dummy.service
 mkdir -p "$EV"
 LOG=$EV/drill-$TAG.log
 log() { echo "[$(date '+%F %T%z')] $*" | tee -a "$LOG"; }
 rc=0
 note() { if [ "$1" = 0 ]; then log "PASS $2"; else log "FAIL $2 (rc=$1)"; rc=1; fi; }
-t0=$(date +%s)
 have() { local s; for s in "${STEPS[@]}"; do [ "$s" = "$1" ] && return 0; done; return 1; }
+unit_of() { "$R" unit "$1"; }
+port_of() { "$R" port "$1"; }
+model_of() { "$R" model "$1"; }
+resident() { "$R" status 2>/dev/null | sed -n 's/^resident: //p'; }
+verify() { # KEY NAME
+  "$S/prod-verify.sh" "$TAG-$2" "$1" > "$EV/drill-$TAG-verify-$2.txt" 2>&1
+  note $? "$1 verified after the $2 step"
+  grep -E 'smoke:|FAIL|ERROR' "$EV/drill-$TAG-verify-$2.txt" | head -4 | cut -c1-160 | tee -a "$LOG"
+}
+accepted() { # cycles the default's guardian has accepted so far
+  grep -c 'cycle [0-9]*: accepted' "$S/../evidence/serve-guardian$( [ "$DEF" = qwen ] && echo '' || echo "-$DEF").log" 2>/dev/null || true
+}
 
 ROUTER_PID=""
 cleanup() {
-  local status=$? verify
+  # Back to the default model and prove it, whatever ended the script.
+  local status=$? verify_rc
   trap - EXIT
   [ -z "$ROUTER_PID" ] || kill "$ROUTER_PID" 2>/dev/null
   systemctl stop "$DUMMY" 2>/dev/null
-  "$S/pair-residency.sh" qwen 2>&1 | tail -3 | tee -a "$LOG"
-  "$S/prod-verify.sh" "$TAG" > "$EV/drill-$TAG-final.txt" 2>&1; verify=$?
+  if [ "$(resident)" != "$DEF" ]; then
+    "$R" "$DEF" 2>&1 | tail -3 | tee -a "$LOG"
+  fi
+  "$S/prod-verify.sh" "$TAG" > "$EV/drill-$TAG-final.txt" 2>&1; verify_rc=$?
   tail -4 "$EV/drill-$TAG-final.txt" | tee -a "$LOG"
-  note "$verify" "production verify after the drill"
-  if [ "$rc" = 0 ]; then log "DRILL PASS: $TAG ($(( $(date +%s) - t0 )) s)"; else log "DRILL FAILED: $TAG (status=$status)"; fi
+  note "$verify_rc" "the default model verified after the drill"
+  if [ "$rc" = 0 ]; then log "DRILL PASS: $TAG ($DEF the default)"; else log "DRILL FAILED: $TAG (status=$status)"; fi
   exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
-chat() { # PORT MODEL MAX_TOKENS [EXTRA JSON]: "<status> in <s>: '<text>'"
+chat() { # PORT MODEL MAX_TOKENS: "<status> in <s>: '<text>'"
   python3 - "$@" <<'PY'
 import json, sys, time, urllib.error, urllib.request
 port, model, max_tokens = sys.argv[1], sys.argv[2], int(sys.argv[3])
-body = {"model": model, "max_tokens": max_tokens, "seed": 7,
-        "messages": [{"role": "user", "content": "Name a color and say in a few words why you chose it."}]}
-if len(sys.argv) > 4 and sys.argv[4]:
-    body.update(json.loads(sys.argv[4]))
+body = {"model": model, "max_tokens": max_tokens, "temperature": 0, "seed": 7,
+        "messages": [{"role": "user", "content": "What is 6*7? Reply with only the number."}]}
 started = time.time()
 try:
     with urllib.request.urlopen(urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/chat/completions", data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json"}), timeout=900) as resp:
+            headers={"Content-Type": "application/json"}), timeout=1800) as resp:
         out = json.load(resp)
     text = (out["choices"][0]["message"].get("content") or "")[:60]
     print(f"{resp.status} in {time.time() - started:.1f}s: {text!r}")
@@ -79,11 +96,11 @@ except Exception as error:
 PY
 }
 expect_chat() { # NAME PORT MODEL
-  local out; out=$(chat "$2" "$3" 48)
+  local out; out=$(chat "$2" "$3" 16)
   log "  $1: $out"
   [[ "$out" == 200\ in* ]]; note $? "$1"
 }
-router_json() { # FIELD of /pair/status
+router_json() { # FIELD of the drill router's /pair/status
   curl -s -m 5 "http://127.0.0.1:$ROUTER_PORT/pair/status" \
     | python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1" 2>/dev/null
 }
@@ -96,87 +113,103 @@ wait_router_resident() { # KEY LIMIT_S
   return 1
 }
 
-log "drill $TAG: steps ${STEPS[*]}"
-systemctl is-active --quiet gufo-prod || { log "production is not active"; exit 1; }
-systemctl is-active --quiet pair-router 2>/dev/null && { log "pair-router is running; stop it first"; exit 1; }
-[ "$(systemctl cat gufo-ds41 2>/dev/null | grep -c 'SERVE_BIN=')" = 1 ] \
-  || { log "gufo-ds41.service is not installed with its binary drop-in"; exit 1; }
-"$S/pair-residency.sh" status 2>&1 | tee -a "$LOG"
-[ "$("$S/pair-residency.sh" status 2>/dev/null | sed -n 's/^resident: //p')" = qwen ] \
-  || { log "qwen is not in residence; run $S/pair-residency.sh qwen first"; exit 1; }
+log "drill $TAG: $DEF is the default, $OTH the other model; steps ${STEPS[*]}"
+[ "$(resident)" = "$DEF" ] || { log "PREFLIGHT: $DEF is not in residence; run $R "$DEF" first"; exit 1; }
+[ "$(port_of qwen)" != "$ROUTER_PORT" ] && [ "$(port_of ds41)" != "$ROUTER_PORT" ] || {
+  log "PREFLIGHT: the drill router's port is a model's"; exit 1; }
+"$R" status 2>/dev/null | tee -a "$LOG"
 
-if have unit; then
-  log "unit: swap -> ds41 (pair-residency.sh)"
+if have other; then
+  log "other: swap -> $OTH with pair-residency.sh"
   s=$(date +%s)
-  "$S/pair-residency.sh" ds41 2>&1 | tee -a "$LOG" | tail -4; note "${PIPESTATUS[0]}" "swap -> ds41"
-  log "  took $(( $(date +%s) - s )) s"
-  systemctl show gufo-ds41 -p NRestarts -p ActiveState --no-pager | tr '\n' ' ' | tee -a "$LOG"; echo
-  tail -4 "$S/../evidence/serve-guardian-ds41.log" 2>/dev/null | cut -c1-170 | tee -a "$LOG"
-  if systemctl is-active --quiet gufo-prod; then note 1 "gufo-prod is inactive while ds41 is up"; else log "  gufo-prod inactive"; fi
-  python3 "$S/main-probe-smoke.py" --port 15005 --model "$DS41" --reasoning-effort none \
-    --out "$EV/drill-$TAG-smoke" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' > "$EV/drill-$TAG-smoke.txt"
-  grep -E 'FAIL|smoke:' "$EV/drill-$TAG-smoke.txt" | tee -a "$LOG"
-  grep -q 'smoke: 7/7 passed' "$EV/drill-$TAG-smoke.txt"; note $? "smoke on the ds41 unit"
-  python3 "$S/ds41-sample-matrix.py" --port 15005 --seeds 1 --expect patched \
-    --out "$EV/drill-$TAG-matrix.jsonl" > "$EV/drill-$TAG-matrix.txt" 2>&1
-  tail -2 "$EV/drill-$TAG-matrix.txt" | tee -a "$LOG"; note "${PIPESTATUS[0]}" "sampled matrix on the ds41 unit"
+  "$R" "$OTH" 2>&1 | tee -a "$LOG" | tail -3
+  note "${PIPESTATUS[0]}" "swap -> $OTH"
+  log "  took $(( $(date +%s) - s )) s; $(systemctl show "$(unit_of "$OTH")" -p NRestarts -p ActiveState --no-pager | tr '\n' ' ')"
+  if systemctl is-active --quiet "$(unit_of "$DEF")"; then
+    note 1 "$(unit_of "$DEF") is active while $OTH is up"
+  else
+    log "  $(unit_of "$DEF") inactive"
+  fi
+  verify "$OTH" other
 fi
 
 if have conflict; then
-  log "conflict: systemctl start gufo-prod while gufo-ds41 is active"
+  log "conflict: systemctl start $(unit_of "$DEF") while $(unit_of "$OTH") is active"
   s=$(date +%s)
-  systemctl start gufo-prod
-  for t in $(seq 1 30); do systemctl is-active --quiet gufo-ds41 || break; sleep 2; done
-  systemctl is-active --quiet gufo-ds41 && note 1 "gufo-ds41 still active after starting gufo-prod" \
-    || log "  gufo-ds41 stopped by the conflict"
-  "$S/pair-residency.sh" qwen 2>&1 | tail -2 | tee -a "$LOG"; note "${PIPESTATUS[0]}" "qwen in residence again"
+  systemctl start "$(unit_of "$DEF")"
+  for t in $(seq 1 30); do systemctl is-active --quiet "$(unit_of "$OTH")" || break; sleep 2; done
+  if systemctl is-active --quiet "$(unit_of "$OTH")"; then
+    note 1 "$(unit_of "$OTH") still active after starting $(unit_of "$DEF")"
+  else
+    log "  $(unit_of "$OTH") stopped by the conflict"
+  fi
+  "$R" "$DEF" 2>&1 | tail -2 | tee -a "$LOG"
+  note "${PIPESTATUS[0]}" "$DEF in residence again"
   log "  took $(( $(date +%s) - s )) s"
-  "$S/prod-verify.sh" "$TAG-conflict" > "$EV/drill-$TAG-verify-conflict.txt" 2>&1
-  note $? "production verify after the conflict step"
+  verify "$DEF" conflict
 fi
 
 if have router; then
-  log "router: pair-router on $ROUTER_PORT (idle 60 s for the drill)"
+  log "router: a drill router on $ROUTER_PORT (idle 60 s); the production router keeps running"
   PAIR_ROUTER_PORT=$ROUTER_PORT PAIR_ROUTER_IDLE_S=60 PAIR_ROUTER_MAX_RESIDENCY_S=0 \
     nohup python3 "$S/pair-router.py" > "$EV/drill-$TAG-router.log" 2>&1 < /dev/null &
   ROUTER_PID=$!
   for t in $(seq 1 20); do curl -s -m 2 "http://127.0.0.1:$ROUTER_PORT/pair/status" | grep -q resident && break; sleep 1; done
-  curl -s -m 5 "http://127.0.0.1:$ROUTER_PORT/v1/models" | python3 -c '
-import json, sys
-print("  models:", {m["id"]: m["x_gufo_pair"].get("state") for m in json.load(sys.stdin)["data"] if "state" in m["x_gufo_pair"]})' \
-    | tee -a "$LOG"
-  log "  the router sees: resident=$(router_json resident)"
-  expect_chat "qwen through the router (no swap)" "$ROUTER_PORT" "$QWEN"
-  log "  a DeepSeek request waits through the swap"
-  expect_chat "ds41 through the router (after a swap)" "$ROUTER_PORT" "$DS41"
-  [ "$(router_json resident)" = ds41 ]; note $? "router: ds41 in residence"
-  log "  a streamed DeepSeek request through the router"
+  log "  the drill router sees: resident=$(router_json resident), default=$(router_json policy | sed -n 's/.*default.: *\([a-z0-9]*\).*/\1/p')"
+  expect_chat "$DEF through the drill router (no swap)" "$ROUTER_PORT" "$(model_of "$DEF")"
+  log "  a $OTH request waits through the swap"
+  expect_chat "$OTH through the drill router (after a swap)" "$ROUTER_PORT" "$(model_of "$OTH")"
+  [ "$(router_json resident)" = "$OTH" ]; note $? "drill router: $OTH in residence"
+  log "  a streamed $OTH request through the drill router"
   curl -s -N -m 300 "http://127.0.0.1:$ROUTER_PORT/v1/chat/completions" -H 'Content-Type: application/json' \
-    -d "{\"model\":\"$DS41\",\"stream\":true,\"max_tokens\":40,\"messages\":[{\"role\":\"user\",\"content\":\"Count from one to five.\"}]}" \
+    -d "{\"model\":\"$(model_of "$OTH")\",\"stream\":true,\"max_tokens\":40,\"messages\":[{\"role\":\"user\",\"content\":\"Count from one to five.\"}]}" \
     > "$EV/drill-$TAG-stream.txt" 2>&1
   printf '  stream: %s chunks, done=%s\n' "$(grep -c '^data: {' "$EV/drill-$TAG-stream.txt")" \
     "$(grep -c 'data: \[DONE\]' "$EV/drill-$TAG-stream.txt")" | tee -a "$LOG"
-  [ "$(grep -c 'data: \[DONE\]' "$EV/drill-$TAG-stream.txt")" = 1 ]; note $? "stream through the router"
+  [ "$(grep -c 'data: \[DONE\]' "$EV/drill-$TAG-stream.txt")" = 1 ]; note $? "stream through the drill router"
   log "  waiting for the idle return (60 s, then the swap)"
   s=$(date +%s)
-  wait_router_resident qwen 200; note $? "router: back to qwen after the idle time"
+  wait_router_resident "$DEF" 200; note $? "drill router: back to $DEF after the idle time"
   log "  took $(( $(date +%s) - s )) s; history: $(curl -s -m 5 "http://127.0.0.1:$ROUTER_PORT/pair/status" \
-    | python3 -c 'import json,sys; print([(h["to"], h["reason"], h["seconds"], h["ok"]) for h in json.load(sys.stdin)["history"]])')" \
+    | python3 -c 'import json,sys; print([(h["from"], h["to"], h["reason"], h["seconds"], h["ok"]) for h in json.load(sys.stdin)["history"]])')" \
     | tee -a "$LOG"
   kill "$ROUTER_PID" 2>/dev/null; wait "$ROUTER_PID" 2>/dev/null; ROUTER_PID=""
-  "$S/prod-verify.sh" "$TAG-router" > "$EV/drill-$TAG-verify-router.txt" 2>&1
-  note $? "production verify after the router step"
+  verify "$DEF" router
 fi
 
 if have fallback; then
-  log "fallback: swap to a unit that never serves port 15005 (READY_S 45)"
+  log "fallback: a swap to a unit that never serves $(port_of "$OTH") (READY_S 45)"
   systemd-run --quiet --unit="${DUMMY%.service}" -p Restart=no /bin/sleep 600 2>&1 | tee -a "$LOG"
   s=$(date +%s)
-  PAIR_UNIT_DS41="$DUMMY" READY_S=45 "$S/pair-residency.sh" ds41 2>&1 | tee -a "$LOG" | tail -4
-  [ "${PIPESTATUS[0]}" = 1 ]; note $? "swap to the dummy failed with exit 1 (qwen restored)"
+  env "PAIR_UNIT_${OTH^^}=$DUMMY" READY_S=45 "$R" "$OTH" 2>&1 | tee -a "$LOG" | tail -4
+  [ "${PIPESTATUS[0]}" = 1 ]; note $? "the swap to the dummy failed with exit 1 ($DEF restored)"
   log "  took $(( $(date +%s) - s )) s"
   systemctl stop "$DUMMY" 2>/dev/null
-  "$S/prod-verify.sh" "$TAG-fallback" > "$EV/drill-$TAG-verify-fallback.txt" 2>&1
-  note $? "production verify after the fallback"
+  verify "$DEF" fallback
+fi
+
+if have rankloss; then
+  log "rankloss: SIGKILL on rank 1 of $DEF, on the peer"
+  [ "$(resident)" = "$DEF" ] || { log "  $DEF is not in residence first; swapping"; "$R" "$DEF" 2>&1 | tail -2 | tee -a "$LOG"; }
+  before=$(accepted)
+  kernel_before=$(dmesg | grep -cE 'timeout reading config|deactivation failed')
+  log "  guardian cycles accepted so far: ${before:-0}; kernel thunderbolt error lines: $kernel_before"
+  ssh -o BatchMode=yes -o ConnectTimeout=6 root@$HOST_B "pkill -9 -f '$("$R" pattern "$DEF")'" \
+    && log "  rank 1 killed at $(date +%T)" || note 1 "killing rank 1 on the peer"
+  s=$(date +%s)
+  recovered=1
+  while [ $(( $(date +%s) - s )) -lt 420 ]; do
+    if [ "$(resident)" = "$DEF" ] && [ "$(accepted)" -gt "${before:-0}" ]; then recovered=0; break; fi
+    sleep 5
+  done
+  note "$recovered" "$DEF recovered from the lost rank"
+  log "  took $(( $(date +%s) - s )) s; guardian: $(tail -3 "$S/../evidence/serve-guardian$( [ "$DEF" = qwen ] && echo '' || echo "-$DEF").log" | cut -c1-150 | tr '\n' '|')"
+  log "  rank 0 said: $(grep -rhoE 'tp_pair_lost[^"]*"[^"]*"' "$S/../evidence/serve-guardian$( [ "$DEF" = qwen ] && echo '' || echo "-$DEF")"/crash-*/r0-c*.log 2>/dev/null | tail -1 | cut -c1-160)"
+  kernel_after=$(dmesg | grep -cE 'timeout reading config|deactivation failed')
+  [ "$kernel_after" = "$kernel_before" ]; note $? "no thunderbolt error in the kernel log ($kernel_before before, $kernel_after after)"
+  ping -c 2 -W 2 "$TBNET_BASE.2" >/dev/null 2>&1; note $? "the peer answers on the tbnet address"
+  "$S/check-kernel-baseline.sh" > "$EV/drill-$TAG-baseline.txt" 2>&1
+  note $? "kernel baseline after the lost rank: $(tail -1 "$EV/drill-$TAG-baseline.txt" | cut -c1-110)"
+  verify "$DEF" rankloss
 fi
 exit "$rc"

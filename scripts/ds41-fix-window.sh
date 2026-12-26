@@ -30,7 +30,6 @@ DS_DIR=/models-ds41/deepseek41-q2
 NAME=DeepSeek-V4.1-Flash-1214
 TOKEN=/root/gufo-main-tp.token
 GOLD_REF=$EV/w2-dspark-s4-gold.jsonl
-PROD_PORT=15003
 
 BUILD_DIR=${1:?build directory}; TAG=${2:?tag}; SESSIONS=${3:?sessions}
 CONTEXT=${4:?context}
@@ -77,8 +76,9 @@ preflight() {
   [ -n "$here" ] && [ "$here" = "$there" ] || {
     log "PREFLIGHT ERROR: model files differ between ranks"; return 1; }
   [ -c /dev/tbstream0 ] || { log "PREFLIGHT ERROR: /dev/tbstream0 missing"; return 1; }
-  curl -s -m 4 "http://127.0.0.1:$PROD_PORT/ready" | grep -q '"ready"' || {
-    log "PREFLIGHT ERROR: production is not ready"; return 1; }
+  [ "$("$S/pair-residency.sh" status 2>/dev/null | sed -n 's/^resident: //p')" \
+    = "$("$S/pair-residency.sh" default 2>/dev/null)" ] || {
+    log "PREFLIGHT ERROR: the default model is not in residence"; return 1; }
   [ -x "$BASELINE_BIN" ] || { log "PREFLIGHT ERROR: baseline binary $BASELINE_BIN"; return 1; }
   [ -d "$BUILD_DIR/.git" ] || [ -f "$BUILD_DIR/.git" ] || {
     log "PREFLIGHT ERROR: $BUILD_DIR is not a git tree"; return 1; }

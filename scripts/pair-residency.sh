@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
-# Which model the TP=2 pair holds: qwen (gufo-prod, the default) or ds41
-# (gufo-ds41). One pair serves one model: the two need 71.5 and 100-105 GiB
-# of the same 120 GiB pool and share /dev/tbstream0, so bringing one up means
-# stopping the other. Every transition ends with /ready answered by the unit
-# that is meant to answer (unit, cgroup and model name checked), or, when the
-# target never becomes ready, with the default back and exit status 1.
+# Which model the TP=2 pair holds: qwen (gufo-prod) or ds41 (gufo-ds41), and
+# which of them is the default. One pair serves one model: the two need 71.5
+# and 100-105 GiB of the same 120 GiB pool and share /dev/tbstream0, so
+# bringing one up means stopping the other. Every transition ends with /ready
+# answered by the unit that is meant to answer (unit, cgroup and model name
+# checked) or, when the target never becomes ready, with the default back and
+# exit status 1 (when the default itself fails, the other model stands in).
 #
-# Usage: pair-residency.sh qwen|ds41|status
+# The default is the pair's one setting: the model pair-router returns to and
+# the one scripts/pair-default.sh enables at boot. It is read from the
+# router unit's PAIR_ROUTER_DEFAULT, so the two cannot disagree.
+#
+# Usage: pair-residency.sh qwen|ds41|status|default|other KEY|unit KEY|port KEY
+#                             model KEY|pattern KEY
 #   READY_S     seconds to wait for the target's /ready (default 300)
-#   FALLBACK_S  seconds to wait for the default's /ready after a failed swap
+#   FALLBACK_S  seconds to wait for the fallback's /ready after a failed swap
 #               (default 300; it does not share READY_S)
 #   PAIR_UNIT_QWEN, PAIR_UNIT_DS41, PAIR_PORT_QWEN, PAIR_PORT_DS41,
 #   PAIR_MODEL_QWEN, PAIR_MODEL_DS41, PAIR_MODEL_PATH_QWEN, PAIR_MODEL_PATH_DS41
@@ -39,10 +45,14 @@ log() { echo "[$(date '+%F %T%z')] $*" | tee -a "$LOG" >&2; }
 
 # Tell pair-router what the pair holds now, when it runs: a swap made outside
 # it (by hand, a drill, a window) would otherwise be noticed only by the
-# router's next request failing.
+# router's next request failing. The router on PAIR_ROUTER_PORT and the one on
+# the standard port (a drill runs a second router with a short idle time).
 notify_router() {
-  curl -s -m 10 -o /dev/null -X POST "http://127.0.0.1:$PAIR_ROUTER_PORT/pair/rediscover" \
-    2>/dev/null || true
+  local port
+  for port in "$PAIR_ROUTER_PORT" 15010; do
+    curl -s -m 10 -o /dev/null -X POST "http://127.0.0.1:$port/pair/rediscover" \
+      2>/dev/null || true
+  done
 }
 finish() { # STATUS: how every swap ends
   notify_router
@@ -53,6 +63,13 @@ unit_of() { [ "$1" = qwen ] && echo "$PAIR_UNIT_QWEN" || echo "$PAIR_UNIT_DS41";
 port_of() { [ "$1" = qwen ] && echo "$PAIR_PORT_QWEN" || echo "$PAIR_PORT_DS41"; }
 model_of() { [ "$1" = qwen ] && echo "$PAIR_MODEL_QWEN" || echo "$PAIR_MODEL_DS41"; }
 other_of() { [ "$1" = qwen ] && echo ds41 || echo qwen; }
+# The default model, from the router unit; qwen where no router says otherwise.
+default_of() {
+  local key
+  key=$(systemctl show pair-router -p Environment --value 2>/dev/null | tr ' ' '\n' \
+        | sed -n 's/^PAIR_ROUTER_DEFAULT=//p')
+  case "$key" in ds41) echo ds41 ;; *) echo qwen ;; esac
+}
 pattern_of() { # KEY: the model's serve processes, rank 0 and rank 1
   local path
   path=$([ "$1" = qwen ] && echo "$PAIR_MODEL_PATH_QWEN" || echo "$PAIR_MODEL_PATH_DS41")
@@ -134,7 +151,7 @@ stop_target() { # KEY
 }
 
 swap() { # KEY
-  local key=$1 other unit t0 rc
+  local key=$1 other unit t0 rc fallback
   if [ "$(resident)" = "$key" ]; then log "$key already resident"; finish 0; fi
   other=$(other_of "$key"); unit=$(unit_of "$key")
   t0=$(date +%s)
@@ -148,15 +165,21 @@ swap() { # KEY
   log "ERROR: $key never became ready in ${READY_S}s; stopping it"
   systemctl stop "$unit" 2>/dev/null || true
   journalctl -u "$unit" --no-pager -n 12 2>/dev/null | cut -c1-200 | tee -a "$LOG" >&2
-  if [ "$key" != qwen ]; then
-    log "fallback -> qwen"
-    systemctl start "$PAIR_UNIT_QWEN" || true
-    if wait_ready qwen "$FALLBACK_S"; then
-      log "fallback -> qwen ready in $(( $(date +%s) - t0 )) s (exit 1: $key failed)"
-      finish 1
-    fi
+  # Something serving beats nothing: the default, or the other model when the
+  # default itself is what failed.
+  fallback=$(default_of)
+  if [ "$fallback" = "$key" ]; then
+    fallback=$other
+    log "ERROR: $key is the default and it failed; bringing up $other instead"
+  else
+    log "fallback -> $fallback"
   fi
-  log "CRITICAL: neither model is ready (exit 2); run $0 qwen"
+  systemctl start "$(unit_of "$fallback")" || true
+  if wait_ready "$fallback" "$FALLBACK_S"; then
+    log "fallback -> $fallback ready in $(( $(date +%s) - t0 )) s (exit 1: $key failed)"
+    finish 1
+  fi
+  log "CRITICAL: neither model is ready (exit 2); run $0 $(default_of)"
   finish 2
 }
 
@@ -170,11 +193,18 @@ status() {
   for key in qwen ds41; do
     echo "$key serve processes: here=$(serves_here "$key") there=$(serves_there "$key")"
   done
+  echo "default: $(default_of)"
   echo "resident: $(resident || echo none)"
 }
 
 case "${1:-}" in
   qwen|ds41) swap "$1" ;;
   status) status ;;
-  *) echo "usage: $0 qwen|ds41|status" >&2; exit 2 ;;
+  default) echo "$(default_of)" ;;
+  other) echo "$(other_of "${2:?qwen|ds41}")" ;;
+  unit) echo "$(unit_of "${2:?qwen|ds41}")" ;;
+  port) echo "$(port_of "${2:?qwen|ds41}")" ;;
+  model) echo "$(model_of "${2:?qwen|ds41}")" ;;
+  pattern) echo "$(pattern_of "${2:?qwen|ds41}")" ;;
+  *) echo "usage: $0 qwen|ds41|status|default|other KEY|unit KEY|port KEY|model KEY" >&2; exit 2 ;;
 esac

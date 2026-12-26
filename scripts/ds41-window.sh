@@ -94,8 +94,9 @@ preflight() {
     log "PREFLIGHT ERROR: model files differ between ranks"; return 1; }
   log "preflight: $(echo "$here" | wc -l) model files with the same names and sizes on both ranks"
   [ -c /dev/tbstream0 ] || { log "PREFLIGHT ERROR: /dev/tbstream0 missing"; return 1; }
-  curl -s -m 4 http://127.0.0.1:15003/ready | grep -q '"ready"' || {
-    log "PREFLIGHT ERROR: production is not ready"; return 1; }
+  [ "$("$S/pair-residency.sh" status 2>/dev/null | sed -n 's/^resident: //p')" \
+    = "$("$S/pair-residency.sh" default 2>/dev/null)" ] || {
+    log "PREFLIGHT ERROR: the default model is not in residence"; return 1; }
 }
 
 candidate_started=0

@@ -3,12 +3,13 @@
 # need 71.5 and 100-105 GiB of the same 120 GiB pool. Each unit declares
 # Conflicts on the other (gufo-prod's side is its drop-in
 # 80-ds41-conflict.conf): systemd 259 applies Conflicts= only from the unit
-# that declares it, so one declaration is not enough. Not enabled at boot;
-# the pair comes up on Qwen, and scripts/pair-residency.sh (called by
+# that declares it, so one declaration is not enough. Which unit starts at
+# boot follows the pair's default model (scripts/pair-default.sh; since
+# 2026-12-26 this one), and scripts/pair-residency.sh (called by
 # scripts/pair-router.py or by hand) switches models. The binary is
 # operational state: a drop-in sets it, as gufo-prod's 45-main-line.conf
-# does. Production's context is set by its drop-in 55-context.conf (524288
-# since 2026-12-25); the value below is the file's default. See
+# does. The context is set by its drop-in 55-context.conf (524288 since
+# 2026-12-25); the value below is the file's default. See
 # HANDOVER-TBSTREAM.md.
 
 [Unit]

@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Candidate-pair window driver for the main-line build (gufo-org main with the
-# USB4 stream transport): park production, launch the candidate TP=2 pair with
-# --usb4-stream on PAIR_PORT, and restore production with a verified /ready.
+# USB4 stream transport): park the pair, launch the candidate TP=2 pair with
+# --usb4-stream on PAIR_PORT, and restore the pair's default model with a
+# verified /ready.
 #
-# Park/restore follow notes/upstream-prefill-sync/01-pair-adapted.sh: the pair
-# never serves on gufo-prod's 15003, and restore() checks that whoever answers
-# 15003 is the gufo-prod unit.
+# The pair holds one model, so parking stops both model units (whichever is
+# up), and restore() brings back the default (pair-residency.sh default) and
+# checks that whoever answers its port is that model's unit. The candidate
+# never serves on a model unit's port.
 #
 # Usage: probe-pair-main.sh park|restore|status|start [TAG]|stop [TAG]|args
 #   BIN              candidate binary inside its nix store output
@@ -32,14 +34,13 @@ BIN="${BIN:-$(readlink -f /root/gufo-main/result-main/bin/gufo 2>/dev/null)}"
 MODEL=/models-ple-ab/Qwen3.8-Flash-Next-UD-Q5_K_XL-00001-of-00006.gguf
 MTP=/models/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf
 MMPROJ=/models-ple-ab/mmproj-BF16.gguf
-PROD_PORT=15003
+R=/root/strix-dual-exp/scripts/pair-residency.sh
 STATE=/tmp/opencode/ple-p3-pair
 REMOTE_LOGS=/root/main-probe
-# Production and candidate ranks have `serve` before `llm`, but rank 0 may
-# put --host/--port between them. Match both forms; prod_serve_pid below
-# verifies the production responder by executable and cgroup.
+# Both model units' ranks and the candidate's have `serve` before `llm`, but
+# rank 0 may put --host/--port between them. Match both forms.
 SERVE_PAT='gufo[^ ]* serve.*llm'
-# The candidate's ranks use the probe token file; production uses a different
+# The candidate's ranks use the probe token file; the model units use another
 # token file. The bracket keeps an ssh carrier shell from matching its own
 # command line, and the pattern is independent of the candidate's version.
 PAIR_PAT='gufo[^ ]*/bin/gufo.*gufo-main-tp[.]token'
@@ -53,26 +54,10 @@ pair_there() { ssh root@$HOST_B "pgrep -f '$PAIR_PAT' | wc -l" 2>/dev/null; }
 serves_here() { echo $(( $(pgrep -f "$SERVE_PAT" 2>/dev/null | wc -l) + $(pair_here) )); }
 serves_there() { echo $(( $(ssh root@$HOST_B "pgrep -f '$SERVE_PAT' | wc -l") + $(pair_there) )); }
 
-prod_serve_pid() {
-  local p exe
-  for p in /proc/[0-9]*; do
-    p=${p#/proc/}
-    grep -q 'gufo-prod.service' "/proc/$p/cgroup" 2>/dev/null || continue
-    exe=$(readlink "/proc/$p/exe" 2>/dev/null) || continue
-    case "$exe" in
-      *gufo-*/bin/.gufo-wrapped|*gufo-*/bin/gufo)
-        echo "$p"
-        return 0
-        ;;
-    esac
-  done
-  return 1
-}
-
 park() {
-  log "PARK systemctl stop gufo-prod"
-  systemctl stop gufo-prod
-  local a=1 b=1
+  log "PARK systemctl stop gufo-prod gufo-ds41 (the pair holds one model)"
+  systemctl stop gufo-prod gufo-ds41
+  local a=1 b=1 t code_p code_d
   for t in $(seq 1 30); do
     a=$(serves_here)
     b=$(serves_there)
@@ -80,36 +65,39 @@ park() {
     sleep 2
   done
   log "park: rankA procs=$a rankB procs=$b"
-  local code
-  code=$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$PROD_PORT/ready" || true)
-  log "park: /ready http_code=$code (expected 000)"
-  [ "$code" = "000" ] && [ "$a" = "0" ] && [ "$b" = "0" ] || return 1
+  code_p=$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$("$R" port qwen)/ready" || true)
+  code_d=$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$("$R" port ds41)/ready" || true)
+  log "park: /ready on the model ports: $code_p $code_d (expected 000 000)"
+  [ "$code_p" = "000" ] && [ "$code_d" = "000" ] && [ "$a" = "0" ] && [ "$b" = "0" ] || return 1
 }
 
 restore() {
-  # A leftover candidate still holds the GPU; production could not load
-  # beside it.
+  # A leftover candidate still holds the GPU; no model could load beside it.
   if [ "$(pair_here)" != "0" ] || [ "$(pair_there)" != "0" ]; then
     log "restore: a candidate pair is still running; stopping it first"
     stop || return 1
   fi
-  log "RESTORE systemctl start gufo-prod"
-  systemctl start gufo-prod
-  local t code body
+  # The default model, brought up and verified by the swap command.
+  local default unit port t code body
+  default=$("$R" default 2>/dev/null || echo qwen)
+  unit=$("$R" unit "$default"); port=$("$R" port "$default")
+  log "RESTORE -> $default ($unit on $port)"
+  "$R" "$default" 2>&1 | tail -3
   for t in $(seq 1 120); do
-    code=$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$PROD_PORT/ready" || true)
-    body=$(curl -s -m 3 "http://127.0.0.1:$PROD_PORT/ready" 2>/dev/null || true)
+    code=$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$port/ready" || true)
+    body=$(curl -s -m 3 "http://127.0.0.1:$port/ready" 2>/dev/null || true)
     if [ "$code" = "200" ]; then
-      if systemctl is-active --quiet gufo-prod && prod_serve_pid >/dev/null; then
-        log "restore poll $t: /ready http_code=200 body='$body' responder=gufo-prod (unit + cgroup verified)"
+      if systemctl is-active --quiet "$unit" \
+         && [ "$("$R" status 2>/dev/null | sed -n 's/^resident: //p')" = "$default" ]; then
+        log "restore poll $t: /ready http_code=200 body='$body' responder=$unit (unit, cgroup and model name verified)"
         return 0
       fi
-      log "ERROR restore: $PROD_PORT answers 200 but NOT from the gufo-prod unit; run: $0 stop"
+      log "ERROR restore: $port answers 200 but NOT from the $unit unit; run: $0 stop"
       return 1
     fi
     sleep 3
   done
-  log "RESTORE FAILED: /ready never 200"
+  log "RESTORE FAILED: /ready never 200 on $port"
   return 1
 }
 
@@ -249,7 +237,7 @@ status() {
   pgrep -af "$SERVE_PAT" | cut -c1-140 || echo "rankA production: none"
   pgrep -af "$PAIR_PAT" | cut -c1-140 || echo "rankA candidate: none"
   ssh root@$HOST_B "pgrep -af '$SERVE_PAT'; pgrep -af '$PAIR_PAT'" 2>/dev/null | cut -c1-140 || echo "rankB: none"
-  echo "prod /ready: $(curl -s -m 3 "http://127.0.0.1:$PROD_PORT/ready" || true)"
+  "$R" status 2>/dev/null | sed 's/^/  /'
   echo "pair /ready: $(curl -s -m 3 "http://127.0.0.1:$PAIR_PORT/ready" || true)"
 }
 

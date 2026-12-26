@@ -25,6 +25,7 @@ rc=0
 log() { echo "[$(date '+%F %T%z')] $*" | tee -a "$LOG"; }
 note() { if [ "$1" = 0 ]; then log "PASS $2"; else log "FAIL $2 (rc=$1)"; rc=1; fi; }
 resident() { "$S/pair-residency.sh" status 2>/dev/null | sed -n 's/^resident: //p'; }
+DEFAULT=$("$S/pair-residency.sh" default 2>/dev/null || echo qwen)
 
 mem_report() {
   awk -v gtt=$(( $(cat /sys/class/drm/card0/device/mem_info_gtt_used 2>/dev/null || echo 0) / 1048576 )) \
@@ -39,8 +40,8 @@ cleanup() {
   # Back to Qwen and prove it, whatever ended the script.
   local status=$? verify
   trap - EXIT
-  if [ "$(resident)" != qwen ]; then
-    "$S/pair-residency.sh" qwen 2>&1 | tail -3 | tee -a "$LOG"
+  if [ "$(resident)" != "$DEFAULT" ]; then
+    "$S/pair-residency.sh" "$DEFAULT" 2>&1 | tail -3 | tee -a "$LOG"
   fi
   "$S/prod-verify.sh" "$TAG" > "$OUT/prod-verify.txt" 2>&1; verify=$?
   tail -4 "$OUT/prod-verify.txt" | tee -a "$LOG"
@@ -54,12 +55,11 @@ trap 'exit 130' INT TERM HUP
 largest=$(echo "$SIZES" | tr ',' '\n' | sort -n | tail -1)
 context=$(systemctl show gufo-ds41 -p Environment --value | tr ' ' '\n' | sed -n 's/^SERVE_CONTEXT=//p')
 log "window $TAG: unit context $context, prompt sizes $SIZES"
-curl -s -m 4 http://127.0.0.1:15003/ready | grep -q '"ready"' || { log "PREFLIGHT ERROR: production is not ready"; exit 1; }
 systemctl is-active --quiet pair-router || { log "PREFLIGHT ERROR: pair-router is not running"; exit 1; }
 [ -n "$context" ] && [ "$context" -ge "$largest" ] || {
   log "PREFLIGHT ERROR: the unit's context ($context) is below the largest size ($largest)"; exit 1; }
 ssh -o BatchMode=yes -o ConnectTimeout=6 root@$HOST_B true || { log "PREFLIGHT ERROR: the peer does not answer"; exit 1; }
-[ "$(resident)" = qwen ] || { log "PREFLIGHT ERROR: qwen is not in residence"; exit 1; }
+[ "$(resident)" = "$DEFAULT" ] || { log "PREFLIGHT ERROR: the default model ($DEFAULT) is not in residence"; exit 1; }
 
 s=$(date +%s)
 "$S/pair-residency.sh" ds41 2>&1 | tee -a "$LOG" | tail -3
@@ -103,6 +103,6 @@ log "guardian log: ${exits:-0} rank exit lines in the unit's log so far"
 [ "${exits:-0}" = 0 ]; note $? "no rank exit in the unit's log"
 
 s=$(date +%s)
-"$S/pair-residency.sh" qwen 2>&1 | tee -a "$LOG" | tail -2
-log "  back to qwen took $(( $(date +%s) - s )) s"
+"$S/pair-residency.sh" "$DEFAULT" 2>&1 | tee -a "$LOG" | tail -2
+log "  back to $DEFAULT took $(( $(date +%s) - s )) s"
 exit "$rc"

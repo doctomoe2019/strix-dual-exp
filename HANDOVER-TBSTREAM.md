@@ -4872,3 +4872,71 @@ and single-machine output parity.
   `final`, first used at 20:13) reported FAILED with every check passing.
   It now replaces its own output files first. Production itself was fine:
   six rows, all with the right hashes.
+
+## 2026-12-26 09:50-10:15 — DEEPSEEK IS THE DEFAULT MODEL (user, after testing: "make deepseek the default loaded model")
+
+### What the testing showed
+- The router's history: a swap to DeepSeek at 08:06 (138 s), back to Qwen at
+  09:08 by the one-hour cap (87 s), and a swap to DeepSeek again at 09:25
+  (111 s), with the session still in use. The cap applied to DeepSeek
+  because Qwen was the default. It applies to Qwen from now on.
+
+### What changed
+- One setting: the router's `PAIR_ROUTER_DEFAULT`, in the drop-in
+  `/etc/systemd/system/pair-router.service.d/50-default.conf`.
+  `pair-residency.sh default` prints it, and every script reads the default
+  there. `scripts/pair-default.sh ds41|qwen|status` sets it together with
+  the boot units and the model in residence, and verifies the result.
+- Applied at 09:56 in three seconds with no swap, DeepSeek being already in
+  residence: the router restarted once (no request in flight), `gufo-ds41`
+  enabled at boot, `gufo-prod` disabled. Verified: DeepSeek on 15005 from
+  its unit, smoke 7/7, its three gold hashes, the boot setting consistent
+  (`evidence/pair-default.log`).
+- Behaviour now: DeepSeek is in residence at boot and after every swap.
+  Qwen is served on request through 15010. The pair returns to DeepSeek
+  after 900 s without a Qwen request, and after 3600 s of Qwen once nothing
+  is in flight.
+- A failed swap falls back to the default; when the default itself fails to
+  come up, the other model stands in (exit 1). The swap command no longer
+  assumes which model is the fallback.
+- Port 15003 answers only while Qwen is in residence: a client on 15003
+  has to use 15010. The router does not own 15003 (unchanged).
+
+### The tooling follows the default
+- `prod-verify.sh [TAG] [qwen|ds41]`: the named model, or the default (then
+  also the boot setting), each on its own port with its own smoke and gold
+  hashes. Evidence under `prod-verify-<tag>-<model>/`.
+- `pair-residency.sh`: `default`, `other`, `unit`, `port`, `model` and
+  `pattern` queries; every swap tells the router on its own port and the
+  one on 15010 (a drill runs a second router).
+- Windows: `probe-pair-main.sh` parks both model units and restores the
+  default; `ds41-window.sh`, `ds41-fix-window.sh`, `ds41-unit-window.sh`
+  and `ds41-long-context.sh` check for the default and return to it.
+- `pair-drill.sh` is written for whichever model is the default and has a
+  new step, `rankloss`: SIGKILL on rank 1 of the default's pair, then the
+  guardian's recovery, the kernel log, the link and the kernel baseline.
+- Under the new default, run so far: the drill's skeleton with no step
+  selected (PASS, no model change) and the router's self-test with
+  `--default ds41` (26/26, twice; 26/26 twice with qwen as well).
+
+### Not yet exercised on the real pair
+- The drill's steps: the swap to Qwen and back, the conflict between the
+  units, the router's return to DeepSeek, a failed swap with DeepSeek
+  restored, and DeepSeek's recovery from a lost rank. Deferred because
+  DeepSeek was in use when the default changed; every step takes the model
+  in residence away. About 15 minutes in a quiet period:
+  `systemd-run --unit=pair-drill --setenv=HOME=/root /bin/bash
+  scripts/pair-drill.sh <tag>`.
+
+### State at 10:15
+- In residence: DeepSeek, gufo 0.45.0 with the first-token fix, context
+  524288, four sessions, on 15005. Router on 15010, default ds41.
+- Qwen: unit inactive and disabled at boot, available on request. Its
+  binary, unit options, caches and rollback notes are as before.
+- `AGENTS.md` still calls the series in `/root/gufo-main` "the source of
+  production's binary"; that is Qwen's binary. Not edited: it is the user's.
+
+### Rollback
+- `scripts/pair-default.sh qwen` sets the router default, the boot units
+  and the model in residence back to Qwen in one command, verified (a swap
+  of about 80 s when DeepSeek is up).

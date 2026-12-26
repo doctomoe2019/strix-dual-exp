@@ -10,9 +10,12 @@ that arrive during a swap, streaming, drain, the idle and max-residency
 returns, a failed swap, chunked uploads with 100-continue, a swap made
 outside the router, and the router's own routes.
 
-Usage: pair-router-selftest.py [--port N] [--keep]
-  --port N   the router's port for the test (default 18990); the fakes take
-             the two ports above it
+Usage: pair-router-selftest.py [--port N] [--default qwen|ds41] [--keep]
+  --port N       the router's port for the test (default 18990); the fakes
+                 take the two ports above it
+  --default KEY  which model is the default for the run (default qwen): every
+                 scenario is written in terms of the default and the other
+                 model, so both settings are exercised
 Exit status is 0 when every scenario passes.
 """
 import argparse
@@ -51,7 +54,7 @@ def fake_swap(target):
         print(f"fake swap -> {target}: failing on request", file=sys.stderr)
         return 1
     port = int(os.environ["FAKE_QWEN_PORT" if target == "qwen" else "FAKE_DS41_PORT"])
-    startup = 0.8 if target == "qwen" else 1.5
+    startup = 0.8 if target == os.environ.get("FAKE_DEFAULT", "qwen") else 1.5
     child = subprocess.Popen([sys.executable, FAKE, "--port", str(port),
                               "--name", MODELS[target], "--startup-s", str(startup)],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -154,9 +157,9 @@ def chat(model=None, **extra):
     return body
 
 
-def chunked_continue(port):
+def chunked_continue(port, model):
     """A chunked request body with Expect: 100-continue on a raw socket."""
-    payload = json.dumps(chat(MODELS["ds41"])).encode()
+    payload = json.dumps(chat(model)).encode()
     with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
         sock.sendall(("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
                       "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
@@ -193,6 +196,8 @@ def main() -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--swap", choices=sorted(MODELS), help=argparse.SUPPRESS)
     parser.add_argument("--port", type=int, default=18990)
+    parser.add_argument("--default", choices=sorted(MODELS), default="qwen",
+                        help="which model is the default for the run")
     parser.add_argument("--keep", action="store_true", help="keep the router and fakes running")
     args = parser.parse_args()
     if args.swap:
@@ -220,11 +225,15 @@ def main() -> int:
             "PAIR_ROUTER_POLL_S": "0.5", "PAIR_ROUTER_CLIENT_TIMEOUT_S": "30",
             "FAKE_CONTROL": control, "FAKE_QWEN_PORT": str(qwen_port),
             "FAKE_DS41_PORT": str(ds41_port), "FAKE_ROUTER_PORT": str(router_port),
+            "PAIR_ROUTER_DEFAULT": args.default, "FAKE_DEFAULT": args.default,
         })
         for key, value in policy.items():
             env["PAIR_ROUTER_" + key] = str(value)
         return env
 
+    DEF = args.default
+    OTH = "ds41" if DEF == "qwen" else "qwen"
+    ALIAS_OTH = {"qwen": "qwen", "ds41": "deepseek"}[OTH]   # an alias of the other model
     processes, log = [], open(f"/tmp/pair-router-selftest-{os.getpid()}.log", "w")
     failed = 0
 
@@ -260,38 +269,38 @@ def main() -> int:
                 pass
 
     try:
-        swap_now("qwen")
+        swap_now(DEF)
         router = start([sys.executable, ROUTER], router_env(), "router")
         time.sleep(1.0)
         R = router_port
 
         code, models, _, _ = get(R, "/v1/models")
         states = {m["id"]: m["x_gufo_pair"].get("state") for m in models.get("data", [])}
-        check("models route", code == 200 and states.get(MODELS["qwen"]) == "resident"
-              and states.get(MODELS["ds41"]) == "unloaded", f"{code} {states}")
+        check("models route", code == 200 and states.get(MODELS[DEF]) == "resident"
+              and states.get(MODELS[OTH]) == "unloaded", f"{code} {states}")
 
-        code, body, _, secs = post(R, "/v1/chat/completions", chat(MODELS["qwen"]))
-        check("forward to the model in residence", code == 200 and MODELS["qwen"] in
+        code, body, _, secs = post(R, "/v1/chat/completions", chat(MODELS[DEF]))
+        check("forward to the model in residence", code == 200 and MODELS[DEF] in
               content(body) and secs < 1.5, f"{code} in {secs:.2f}s")
 
-        code, body, _, secs = post(R, "/v1/chat/completions", chat(MODELS["ds41"]))
+        code, body, _, secs = post(R, "/v1/chat/completions", chat(MODELS[OTH]))
         check("a request for the other model swaps, then is served", code == 200
-              and MODELS["ds41"] in content(body) and secs >= 1.4,
+              and MODELS[OTH] in content(body) and secs >= 1.4,
               f"{code} in {secs:.2f}s")
         snap = status(R)
-        check("state after the swap", snap["resident"] == "ds41" and snap["counts"]["held"] == 1
+        check("state after the swap", snap["resident"] == OTH and snap["counts"]["held"] == 1
               and snap["history"][-1]["ok"], f"resident={snap['resident']} held={snap['counts']['held']}")
 
         code, body, _, _ = post(R, "/v1/chat/completions", chat())
         check("a request without a model goes to the model in residence", code == 200
-              and MODELS["ds41"] in content(body), str(code))
+              and MODELS[OTH] in content(body), str(code))
 
         code, body, _, _ = post(R, "/v1/chat/completions", chat("no-such-model"))
         check("an unknown model name reaches the server (404)", code == 404
               and body.get("error", {}).get("code") == "model_not_found", f"{code} {str(body)[:80]}")
 
-        code, text, done, secs = stream(R, chat(MODELS["ds41"]))
-        check("streaming is relayed", code == 200 and done and MODELS["ds41"] in text,
+        code, text, done, secs = stream(R, chat(MODELS[OTH]))
+        check("streaming is relayed", code == 200 and done and MODELS[OTH] in text,
               f"{code} done={done} in {secs:.2f}s")
 
         # A slow stream in flight, then a request for the other model: the
@@ -306,15 +315,15 @@ def main() -> int:
 
         def outgoing():
             time.sleep(0.2)
-            attempt("outgoing", lambda: post(R, "/v1/chat/completions", chat(MODELS["ds41"])))
+            attempt("outgoing", lambda: post(R, "/v1/chat/completions", chat(MODELS[OTH])))
 
         threads = [threading.Thread(target=attempt,
-                                    args=("slow", lambda: stream(R, chat(MODELS["ds41"], slow=True))))]
+                                    args=("slow", lambda: stream(R, chat(MODELS[OTH], slow=True))))]
         threads[0].start()
         time.sleep(0.5)
         threads += [
             threading.Thread(target=attempt, args=("other", lambda: post(
-                R, "/v1/chat/completions", chat(MODELS["qwen"]), timeout=60))),
+                R, "/v1/chat/completions", chat(MODELS[DEF]), timeout=60))),
             threading.Thread(target=outgoing)]
         for thread in threads[1:]:
             thread.start()
@@ -322,12 +331,12 @@ def main() -> int:
             thread.join(60)
         for name in ("slow", "other", "outgoing"):
             result.setdefault(name, (0, "the request did not finish", {}, 0.0))
-        s_ok = result["slow"][0] == 200 and result["slow"][2] and MODELS["ds41"] in str(result["slow"][1])
+        s_ok = result["slow"][0] == 200 and result["slow"][2] and MODELS[OTH] in str(result["slow"][1])
         check("a stream in flight finishes before the swap (drain)", s_ok,
               f"{result['slow'][0]} done={result['slow'][2]} in {result['slow'][3]:.1f}s")
         o_code, o_body, o_headers, o_secs = result["other"]
         check("the request that caused the swap waits and is served", o_code == 200
-              and isinstance(o_body, dict) and MODELS["qwen"] in
+              and isinstance(o_body, dict) and MODELS[DEF] in
               content(o_body) and o_secs >= 2,
               f"{o_code} in {o_secs:.1f}s")
         g_code, g_body, g_headers, _ = result["outgoing"]
@@ -335,31 +344,31 @@ def main() -> int:
               and g_body.get("error", {}).get("code") == "model_swap_in_progress"
               and g_headers.get("Retry-After") == "7", f"{g_code} {str(g_body)[:90]}")
 
-        code, _, _, _ = post(R, "/v1/chat/completions", chat(MODELS["ds41"]), timeout=60)
+        code, _, _, _ = post(R, "/v1/chat/completions", chat(MODELS[OTH]), timeout=60)
         check("a request brings the other model back", code == 200
-              and status(R)["resident"] == "ds41", f"{code} resident={status(R)['resident']}")
+              and status(R)["resident"] == OTH, f"{code} resident={status(R)['resident']}")
         began = time.monotonic()
-        check("the pair returns to the default after the idle time", wait_resident(R, "qwen", 20),
+        check("the pair returns to the default after the idle time", wait_resident(R, DEF, 20),
               f"{time.monotonic() - began:.1f}s after the last request; reasons "
               f"{[h['reason'] for h in status(R)['history']]}")
         check("the return was for idle", status(R)["history"][-1]["reason"] == "idle")
 
-        json.dump({"pid": json.load(open(control))["pid"], "fail": "ds41"}, open(control, "w"))
-        code, body, _, secs = post(R, "/v1/chat/completions", chat(MODELS["ds41"]))
+        json.dump({"pid": json.load(open(control))["pid"], "fail": OTH}, open(control, "w"))
+        code, body, _, secs = post(R, "/v1/chat/completions", chat(MODELS[OTH]))
         check("a failed swap answers 503 and leaves the default in residence", code == 503
               and body.get("error", {}).get("code") == "model_swap_failed"
-              and status(R)["resident"] == "qwen", f"{code} in {secs:.1f}s resident={status(R)['resident']}")
+              and status(R)["resident"] == DEF, f"{code} in {secs:.1f}s resident={status(R)['resident']}")
         json.dump({"pid": json.load(open(control))["pid"], "fail": None}, open(control, "w"))
 
-        code, body, _, _ = post(R, "/v1/chat/completions", chat("deepseek"))
+        code, body, _, _ = post(R, "/v1/chat/completions", chat(ALIAS_OTH))
         check("an alias selects its model", code == 200
-              and MODELS["ds41"] in content(body), str(code))
+              and MODELS[OTH] in content(body), str(code))
 
-        interim, head, answer = chunked_continue(R)
+        interim, head, answer = chunked_continue(R, MODELS[OTH])
         check("chunked upload with 100-continue", "100 Continue" in interim and " 200 " in head
-              and MODELS["ds41"] in answer, f"{interim} then {head}")
+              and MODELS[OTH] in answer, f"{interim} then {head}")
 
-        big = chat(MODELS["ds41"], pad="x" * (2 << 20))
+        big = chat(MODELS[OTH], pad="x" * (2 << 20))
         code, body, _, _ = post(R, "/v1/chat/completions", big)
         check("a 2 MiB request body", code == 200, str(code))
 
@@ -376,33 +385,33 @@ def main() -> int:
         check("HEAD passes through", resp.status == 200, str(resp.status))
         resp.read(); conn.close()
         code, body, _, _ = get(R, "/ready")
-        check("GET /ready is the resident model's", code == 200 and body.get("model") == MODELS["ds41"],
+        check("GET /ready is the resident model's", code == 200 and body.get("model") == MODELS[OTH],
               str(body))
 
         # A swap made outside the router, as by hand or by a window script,
         # without the command's notice: the router's idea is stale.
         env = router_env()
         env["FAKE_NO_NOTIFY"] = "1"
-        subprocess.run([sys.executable, os.path.abspath(__file__), "--swap", "qwen"],
+        subprocess.run([sys.executable, os.path.abspath(__file__), "--swap", DEF],
                        env=env, check=False)
-        stale = status(R)["resident"] == "ds41"
+        stale = status(R)["resident"] == OTH
         code, body, _, _ = get(R, "/ready")
         check("a swap outside the router: /ready succeeds on the first request",
-              stale and code == 200 and body.get("model") == MODELS["qwen"],
-              f"router held {'ds41 (stale)' if stale else 'something else'}; {code} {body}")
-        code, body, _, secs = post(R, "/v1/chat/completions", chat(MODELS["ds41"]), timeout=60)
+              stale and code == 200 and body.get("model") == MODELS[DEF],
+              f"router held {OTH + ' (stale)' if stale else 'something else'}; {code} {body}")
+        code, body, _, secs = post(R, "/v1/chat/completions", chat(MODELS[OTH]), timeout=60)
         check("a request for the other model still swaps", code == 200
-              and MODELS["ds41"] in content(body), f"{code} in {secs:.1f}s")
-        subprocess.run([sys.executable, os.path.abspath(__file__), "--swap", "qwen"],
+              and MODELS[OTH] in content(body), f"{code} in {secs:.1f}s")
+        subprocess.run([sys.executable, os.path.abspath(__file__), "--swap", DEF],
                        env=router_env(), check=False)
         check("the swap command's notice: the router knows at once, no request",
-              status(R)["resident"] == "qwen", f"resident={status(R)['resident']}")
+              status(R)["resident"] == DEF, f"resident={status(R)['resident']}")
         conn = http.client.HTTPConnection("127.0.0.1", R, timeout=10)
         conn.request("POST", "/pair/rediscover")
         resp = conn.getresponse()
         data = json.loads(resp.read() or b"{}")
         check("POST /pair/rediscover answers from this host", resp.status == 200
-              and data.get("resident") == "qwen", f"{resp.status} {data}")
+              and data.get("resident") == DEF, f"{resp.status} {data}")
         conn.request("GET", "/pair/rediscover")
         resp = conn.getresponse()
         resp.read()
@@ -412,17 +421,17 @@ def main() -> int:
         # Max residency: with the idle time far off, four seconds of residence
         # end at the first moment nothing is in flight.
         router.terminate(); router.wait(timeout=10)
-        swap_now("qwen")
+        swap_now(DEF)
         router = start([sys.executable, ROUTER], router_env(IDLE_S=600, MAX_RESIDENCY_S=4), "router")
         time.sleep(1.0)
-        code, _, _, _ = post(R, "/v1/chat/completions", chat(MODELS["ds41"]))
+        code, _, _, _ = post(R, "/v1/chat/completions", chat(MODELS[OTH]))
         stop = time.monotonic() + 7
         served = 0
         while time.monotonic() < stop:
-            code, _, _, _ = post(R, "/v1/chat/completions", chat(MODELS["ds41"]), timeout=60)
+            code, _, _, _ = post(R, "/v1/chat/completions", chat(MODELS[OTH]), timeout=60)
             served += code == 200
             time.sleep(0.5)
-        check("max residency returns the pair to the default", wait_resident(R, "qwen", 20)
+        check("max residency returns the pair to the default", wait_resident(R, DEF, 20)
               and any(h["reason"] == "max residency" for h in status(R)["history"]),
               f"{served} requests served; reasons {[h['reason'] for h in status(R)['history']]}")
         router.terminate(); router.wait(timeout=10)

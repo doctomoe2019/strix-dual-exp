@@ -1,8 +1,10 @@
 # pair-router: one URL for the two models the TP=2 pair can hold. It sends
 # each request by its model name to the model in residence (Qwen on 15003,
 # DeepSeek on 15005) and swaps the pair on request through
-# scripts/pair-residency.sh. The default model is Qwen; the pair returns to it
-# after PAIR_ROUTER_IDLE_S without a DeepSeek request, and at
+# scripts/pair-residency.sh. The default model is PAIR_ROUTER_DEFAULT, set by
+# a drop-in through scripts/pair-default.sh (since 2026-12-26 DeepSeek; every
+# script reads the default from here). The pair returns to it after
+# PAIR_ROUTER_IDLE_S without a request for the other model, and at
 # PAIR_ROUTER_MAX_RESIDENCY_S once nothing is in flight. The port is opt-in:
 # nothing moves here unless a client is pointed at it. See pair-router.py.
 # scripts/pair-router-selftest.py exercises it without the pair.
