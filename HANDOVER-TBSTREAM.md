@@ -5055,3 +5055,89 @@ and single-machine output parity.
 ### State at 15:20
 - Unchanged: DeepSeek in residence (NRestarts 0), both processes on every
   CPU, router default ds41, verified after each window.
+
+## 2026-12-26 16:40-17:50 — DEEPSEEK UNIT ON A BLOCKING-WAIT BUILD, WITH A DISK CACHE (user: "ok for disk cache and the host waits block", "Can we increase the disk cache a bit?")
+
+### The code
+- `a3dad033` on `prod/tbstream-on-main` in `/root/gufo-main` (local only,
+  never pushed): the USB4 stream communicator sets
+  `hipDeviceScheduleBlockingSync` at setup, as the RDMA communicator does, and
+  its log line ends `sync=blocking`. The series `gufo/main-line/` carries it
+  as `0004`. Qwen's binary (`83048da6`) does not.
+- The DeepSeek branch `prod/ds41-preview-fix` in `/root/gufo-ds41` took the
+  same commit as `588c5804`, on top of the first-token fix `137b9d35`. Built
+  in 329 s with production parked:
+  `/nix/store/wc99igd6vklkhlvh2b4jb63rn3sxiicb-gufo-0.45.0` (`gufo version
+  0.45.0 (588c580)`), on both hosts. The unit's drop-in `50-binary.conf`
+  names it; the previous one is kept as `/root/50-ds41-binary.conf.9v0krs0s`.
+- `git -C /root/gufo-main format-patch -o gufo/main-line` writes inside
+  `/root/gufo-main`; the README now names the absolute path.
+
+### The disk cache
+- Drop-in `/etc/systemd/system/gufo-ds41.service.d/60-disk-cache.conf`:
+  `SERVE_CACHE_DISK=/root/gufo-cache-ds41` and
+  `SERVE_CACHE_DISK_BYTES=206158430208`, 192 GiB on each host (64 GiB from
+  the window until 17:44; raised on the user's request, one restart, ready
+  in 99 s, verified). The guardian passes `--cache-disk` and
+  `--cache-disk-bytes` to both ranks; rank 0 writes `v2/`, rank 1
+  `tp2-peer/`. Qwen's own cache directory is not touched.
+- Why: until now every model swap dropped the prompt cache, and the first
+  turn of a long conversation re-prefilled cold (188K tokens in 154 s on
+  2026-12-26 at 09:30). The main-line disk tier had been accepted on this
+  pair for Qwen only.
+- Acceptance, `scripts/ds41-cache-accept.py` (the terms of the Qwen test): a
+  38,883-token session cold in 22,075 ms; after both ranks restarted (96 s to
+  ready), the same request gave the same answer with 38,880 of 38,883 tokens
+  from disk in 561 ms (`event=disk_restore`, 53 MB in 81 pieces, 71 ms of
+  filesystem time); a follow-up turn continued it. 4/4.
+- Footprint: about 55 KB of disk per prompt token on each host (2.1 GiB for
+  that session's checkpoints, of which the restored one is 53 MB). 192 GiB
+  holds about eighteen conversations of 188K tokens, or six at 512K. At the
+  cap about 500 GiB would remain free on rank 0 and 600 GiB on rank 1.
+
+### Window `w10-blocksync` (16:50-17:06; `scripts/ds41-blocksync-window.sh`)
+- Park, build, copy to the peer, install both drop-ins, restore (107 s to
+  ready, load 99 s), then all PASS: the communicator's line reads
+  `sync=blocking`; the cache is on; unit, cgroup, model name, smoke 7/7 and
+  the three gold hashes; the sampled-request matrix (88 requests, none
+  failed, seeded text repeats); thinking 7/7; the cache acceptance above;
+  the default model verified at the end. Zero [ERROR] lines.
+- `scripts/ds41-power-sample.sh` (+ `ds41-loadgen.py`): one fixed 29K-prompt
+  greedy decode of 1,200 tokens and three cold 17K prefills, both ranks
+  sampled every second, after a warm-up and a minute idle.
+
+| Run | Binary | GPU before, rank 0 / 1 | Decode | Cycles (ms each) | Prefill tok/s | Serve CPU, rank 0 / 1 | SoC W under decode, rank 0 / 1 | GPU under decode, rank 0 / 1 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| before, 16:45 | `137b9d3` | 37 / 49 °C | 34.88 tok/s | 668 (51.5) | 1,946 / 1,958 / 1,963 | 198% / 198% | 86.4 / 119.8 | 48 / 58 °C |
+| after, in the window | `588c580` | 43 / 54 °C | 34.54 tok/s | 677 (51.3) | 1,947 / 1,907 / 1,944 | 119% / 110% | 88.5 / 122.8 | 55 / 68 °C |
+| after, 34 min idle, 17:40 | `588c580` | 36 / 48 °C | 34.69 tok/s | 675 (51.2) | 1,888 / 1,941 / 1,936 | 119% / 111% | 85.8 / 118.1 | 48 / 58 °C |
+
+- The change does what it says: the second thread no longer spins (91% of a
+  core down to 13-21% on each rank).
+- It bought no heat and no power. From the same cool start, package power is
+  within 1.5% and the temperatures are the same to the degree. The middle
+  row's higher figures were its warmer start.
+- It costs up to 1% of speed, in one direction across every pair: decode
+  34.54-34.69 against 34.84-34.89 tok/s (eight runs of the old binary that
+  day), with the time per cycle equal (51.2-51.3 against 50.9-51.6 ms); the
+  prefill medians 1,958 against 1,944 and 1,936 tok/s. A blocking wait wakes
+  later than a spinning one: one host wait per decode cycle, one per
+  exchange in prefill.
+- Why upstream's reason does not apply here: on RDMA a spinning wait held
+  off the driver's completion work; with this transport the pump thread is
+  the completion work, and decode cycles were already regular.
+- Left in production as approved, with the choice to the user. Going back:
+  copy `/root/50-ds41-binary.conf.9v0krs0s` over `50-binary.conf`,
+  `systemctl daemon-reload`, `systemctl restart gufo-ds41` (about two
+  minutes); the disk cache stays.
+
+### State at 17:50
+- DeepSeek in residence on 15005 from `588c580`, context 524288, four
+  sessions, RAM cache 4 GiB, disk cache 192 GiB; router default ds41;
+  verified (smoke 7/7, three gold hashes) after the restart that raised the
+  cap, at about 17:47.
+- Qwen unchanged: binary `83048da6`, its own cache directory, no `0004`.
+  A rebuild needs a Qwen swap and a `prod-verify.sh <tag> qwen`.
+- The first after-run of the power sample ran straight after the load and
+  the checks; a before-and-after with this sample wants the same idle before
+  each run (the third row above is the comparable one).

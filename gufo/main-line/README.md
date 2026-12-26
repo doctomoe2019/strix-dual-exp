@@ -16,23 +16,35 @@ pair.
 | `0001` | The OS leaf `src/platform/os/usb4_stream.*` over `/dev/tbstream*`, and its CPU test |
 | `0002` | `src/runtime/distributed/usb4_stream_communicator.*` and its single-host GPU test |
 | `0003` | `--usb4-stream PATH` on `gufo serve`, from the CLI through to `CreatePairCommunicator`; the exchange bench's `--usb4-stream`, docs and tests |
+| `0004` | The communicator's host waits block instead of spinning, as the RDMA communicator's do |
 
 `0002` is `gufo-org/gufo#2032` (open and unreviewed; an outside contribution
 that is in part our own earlier tbstream code) rebased onto
-`src/runtime/distributed`: namespace and include paths only.
+`src/runtime/distributed`: namespace and include paths only. `0004` is ours.
 
-## Built artifact in production
+## Built artifacts in production
 
-`/nix/store/fh4s37ksnabzwz5ab09pllaf0zrjhbya-gufo-0.45.0`, reported as
-`gufo version 0.45.0 (83048da)`. It was built with
-`nix build .#release --cores 30 --max-jobs 1 --accept-flake-config -o result-main`
-from the tree that is now the local commits `789e4910`, `6321704e`, `83048da6`
-on `prod/tbstream-on-main` in `/root/gufo-main`. The same store output is on both
-hosts (`nix copy --to ssh://<peer> <output>`). The 0.45.0 rebase retains both
+Two builds of this tree are in use, each on both hosts (`nix copy --to
+ssh://<peer> <output>`):
+
+- Qwen's unit, `gufo-prod.service`: `/nix/store/fh4s37ksnabzwz5ab09pllaf0zrjhbya-gufo-0.45.0`,
+  reported as `gufo version 0.45.0 (83048da)`, built with
+  `nix build .#release --cores 30 --max-jobs 1 --accept-flake-config -o result-main`
+  from the tree that is now the local commits `789e4910`, `6321704e`,
+  `83048da6` on `prod/tbstream-on-main` in `/root/gufo-main`. It does not
+  carry `0004`.
+- DeepSeek's unit, `gufo-ds41.service`: `/nix/store/wc99igd6vklkhlvh2b4jb63rn3sxiicb-gufo-0.45.0`,
+  reported as `gufo version 0.45.0 (588c580)`, built the same way from
+  `prod/ds41-preview-fix` in `/root/gufo-ds41`: the three commits above, the
+  first-token fix `137b9d35` (`gufo/ds41-fix/`) and `588c5804`, which is
+  `0004`.
+
+The 0.45.0 rebase retains both
 upstream's UTF-8 console sources and the USB4 sources in
 `src/platform/os/CMakeLists.txt`; `83048da6` also records the USB4 refusal cases
 in `text_scenarios.golden`. Results of the test and deployment are in
-`HANDOVER-TBSTREAM.md` and, locally, in `evidence/main-probe/`.
+`HANDOVER-TBSTREAM.md` and, locally, in `evidence/main-probe/` and
+`evidence/ds41-probe/`.
 
 ## Moving to a newer main
 
@@ -51,5 +63,6 @@ in `text_scenarios.golden`. Results of the test and deployment are in
    and `scripts/main-probe-cache.py` are the checks. Gate on the gold content
    hashes in `HANDOVER-TBSTREAM.md`.
 4. Regenerate this directory:
-   `git -C /root/gufo-main format-patch -q <new-base>..HEAD -o gufo/main-line`,
-   update the base and the artifact above, secret-scan, commit, push.
+   `git -C /root/gufo-main format-patch -q <new-base>..HEAD -o /root/strix-dual-exp/gufo/main-line`
+   (an absolute path: a relative one lands inside `/root/gufo-main`), then
+   update the base and the artifacts above, secret-scan, commit, push.

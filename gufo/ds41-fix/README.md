@@ -8,7 +8,7 @@ not on `prod/tbstream-on-main` and was not pushed to any gufo remote.
 | Patch | `0001-fix-deepseek41flash-draw-a-pair-s-first-DSpark-ancho.patch` |
 | Base | `83048da6`, the head of `prod/tbstream-on-main` in `/root/gufo-main` (the source of production's binary) |
 | Commit | `137b9d35` on `prod/ds41-preview-fix`, a worktree of `/root/gufo-main` at `/root/gufo-ds41` |
-| Artifact | `/nix/store/9v0krs0s7bs4nsz0c42a5wxnd5nxkdiv-gufo-0.45.0`, reported as `gufo version 0.45.0 (137b9d3)`, on both hosts |
+| Artifact | `/nix/store/wc99igd6vklkhlvh2b4jb63rn3sxiicb-gufo-0.45.0`, reported as `gufo version 0.45.0 (588c580)`, on both hosts. It carries this fix and, as commit `588c5804` on top of it, the USB4 stream communicator's blocking host waits (main-line `0004`). The fix alone was `/nix/store/9v0krs0s7bs4nsz0c42a5wxnd5nxkdiv-gufo-0.45.0`, `0.45.0 (137b9d3)` |
 | Used by | `gufo-ds41.service` (its drop-in `50-binary.conf`). Qwen production keeps `/nix/store/fh4s37ksnabzwz5ab09pllaf0zrjhbya-gufo-0.45.0` |
 
 ## The defect

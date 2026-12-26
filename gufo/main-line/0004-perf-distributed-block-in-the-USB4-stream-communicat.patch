@@ -1,0 +1,74 @@
+From a3dad033cd95d99314ea55f82329dc708e17cd94 Mon Sep 17 00:00:00 2001
+From: doctomoe <doctomoe@localhost>
+Date: Sat, 26 Dec 2026 16:41:45 +0100
+Subject: [PATCH 4/4] perf(distributed): block in the USB4 stream
+ communicator's host waits instead of spinning
+
+---
+ .../distributed/usb4_stream_communicator.cpp  | 29 +++++++++++++++++--
+ 1 file changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/src/runtime/distributed/usb4_stream_communicator.cpp b/src/runtime/distributed/usb4_stream_communicator.cpp
+index 1304bf6c..813a03f9 100644
+--- a/src/runtime/distributed/usb4_stream_communicator.cpp
++++ b/src/runtime/distributed/usb4_stream_communicator.cpp
+@@ -222,8 +222,9 @@ public:
+ 
+   [[nodiscard]] std::string Describe() const override {
+     const std::string dev = channel_ ? channel_->path() : config_.device_path;
+-    return "usb4_stream=" + dev +
+-           " windows=host window_bytes=" + std::to_string(config_.window_bytes);
++    return "usb4_stream=" + dev + " windows=host window_bytes=" +
++           std::to_string(config_.window_bytes) +
++           (blocking_sync_ ? " sync=blocking" : " sync=default");
+   }
+ 
+   [[nodiscard]] bool BeginOperation(std::uint64_t scope_id,
+@@ -533,6 +534,28 @@ private:
+     std::string error;
+   };
+ 
++  /// Makes the device's host waits block instead of spin, as the RDMA
++  /// communicator does. Here the pump thread reads the stream itself, so a
++  /// spinning HIP wait holds off no completion work; what it costs is a core
++  /// at full tilt through every decode (one thread at about 90% on each rank
++  /// of a Strix Halo pair, measured), on a package that shares its power and
++  /// its heat with the GPU. The pump keeps polling: nothing wakes a reader of
++  /// this device. A failure keeps the default and shows in Describe.
++  void UseBlockingSync() noexcept {
++    unsigned flags = 0;
++    if (hipGetDeviceFlags(&flags) != hipSuccess) {
++      return;
++    }
++    if ((flags & hipDeviceScheduleMask) == hipDeviceScheduleBlockingSync) {
++      blocking_sync_ = true;
++      return;
++    }
++    blocking_sync_ =
++        hipSetDeviceFlags(
++            (flags & ~static_cast<unsigned>(hipDeviceScheduleMask)) |
++            hipDeviceScheduleBlockingSync) == hipSuccess;
++  }
++
+   [[nodiscard]] bool Setup(TpBootstrap& bootstrap, SetupRounds* rounds,
+                            std::string* error) {
+     if (config_.rank > 1 || config_.window_bytes < (64U << 10) ||
+@@ -547,6 +570,7 @@ private:
+       SetError(error, "hipSetDevice for the TP USB4STREAM communicator failed");
+       return false;
+     }
++    UseBlockingSync();
+     if (!channel_) {
+       channel_ = usb4::Channel::Open(config_.device_path, error);
+       if (!channel_) {
+@@ -1319,6 +1343,7 @@ private:
+   std::unique_ptr<usb4::Channel> channel_;
+   net::Socket watch_;
+   bool initialized_{false};
++  bool blocking_sync_{false};
+ 
+   void* send_host_{nullptr};
+   void* receive_host_{nullptr};
+-- 
+2.53.0
+

@@ -8,7 +8,9 @@
 # 2026-12-26 this one), and scripts/pair-residency.sh (called by
 # scripts/pair-router.py or by hand) switches models. The binary is
 # operational state: a drop-in sets it, as gufo-prod's 45-main-line.conf
-# does. The context is set by its drop-in 55-context.conf (524288 since
+# does. So is the disk cache (drop-in 60-disk-cache.conf since 2026-12-26: a
+# directory on each host, which keeps sessions across restarts and swaps).
+# The context is set by its drop-in 55-context.conf (524288 since
 # 2026-12-25); the value below is the file's default. See
 # HANDOVER-TBSTREAM.md.
 

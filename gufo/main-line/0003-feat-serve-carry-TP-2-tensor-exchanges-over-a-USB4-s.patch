@@ -1,7 +1,7 @@
 From 83048da677bb6d5d00a6c040c4ab4b08bb233216 Mon Sep 17 00:00:00 2001
 From: doctomoe <doctomoe@localhost>
 Date: Thu, 24 Dec 2026 22:08:15 +0100
-Subject: [PATCH 3/3] feat(serve): carry TP=2 tensor exchanges over a USB4
+Subject: [PATCH 3/4] feat(serve): carry TP=2 tensor exchanges over a USB4
  stream (--usb4-stream)
 
 ---
