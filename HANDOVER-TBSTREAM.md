@@ -5141,3 +5141,84 @@ and single-machine output parity.
 - The first after-run of the power sample ran straight after the load and
   the checks; a before-and-after with this sample wants the same idle before
   each run (the third row above is the comparable one).
+
+## 2026-12-27 09:20-09:50 — THE ROUTER'S MODEL LIST CARRIES WHAT EACH SERVER REPORTS (user: "fix this, only real data, no upstream fixes if not needed")
+
+### The finding
+- A downstream gateway (grompy, session of 2026-12-27 08:07) reads this
+  pair's models through the observatory at the router's `/v1` and saw a bare
+  list: `id`, `object`, `created`, `owned_by`, `x_gufo_pair`. It took that
+  for a gufo defect. It was the router's: `send_models()` built each entry
+  from those keys and never asked gufo.
+- gufo already reports in the standard path. Its `/v1/models` and `/models`
+  are one handler (`src/serving/api/router/src/models.rs`), which emits
+  `context_length` and `architecture.input_modalities`; on 15005 directly:
+  `{"id":"DeepSeek-V4.1-Flash-1214",...,"context_length":524288,
+  "architecture":{"input_modalities":["text","image"]}}`. Upstream `main`
+  carries the same file. No gufo change: the three gufo trees are untouched.
+- gufo reports nothing else: no `/v1/models/{id}`, `/v1/props` or
+  `/v1/model/info` (404), no tool or reasoning capability, no output cap
+  (`/props` says `max_tokens: -1`). Those stay unlisted.
+
+### The change (`scripts/pair-router.py`; self-test, fake server, unit)
+- `Catalog`: the model in residence is asked for its own `/v1/models` entry
+  (2 s timeout; on each list call, and by a thread every 2 s whenever the
+  model in residence was last heard from a minute or more ago, so a model
+  is heard from without a client). The answer is kept in memory and in
+  `/var/lib/pair-router/models.json` (`StateDirectory=pair-router` in the
+  unit), so a restart of the router leaves the model that is away described.
+  Nothing is entered by hand.
+- `GET /v1/models`: a model's entry is its server's answer, every field as
+  sent, plus `x_gufo_pair`. From the last answer while the model is away,
+  then with `x_gufo_pair.reported_at` (unix seconds). A model never heard
+  from lists its name only. An alias carries its model's fields.
+- `GET /v1/models/{id}`: one entry by name or alias (case as a request's
+  model is matched), built from the same list; nothing is loaded for it;
+  404 `model_not_found` otherwise.
+- Asking reads the model's list and is no use of the model: no acquire, so
+  the idle return is untouched. `pair-router.py --check` prints each
+  model's `reported_at`.
+
+### Proof
+- Self-test 39/39 with either default (13 new checks): heard from without a
+  client; the fields of the model in residence, of its alias and, after a
+  swap, of the one that came in; the one that went away dated; a restart of
+  the router keeping the answer; the list and `models.json` agreeing; the
+  retrieve routes; the away model retrieved with no swap.
+- 09:40:21 the router was restarted with nothing in flight (idle 1046 s, no
+  swap ever run by the old process). No model unit touched: gufo-ds41
+  NRestarts 0. 09:40:23 its log: `DeepSeek-V4.1-Flash-1214 reports for
+  itself: {"architecture": {"input_modalities": ["text", "image"]},
+  "context_length": 524288, ...}`.
+- Through 15010: DeepSeek, `ds41` and `deepseek` carry `context_length`
+  524288 and `architecture.input_modalities` `["text","image"]`; Qwen lists
+  its name only. `/v1/models/{id}`: 200 for the name, both aliases,
+  `DS41`, and Qwen (history still empty: no swap); 404 for an unknown name.
+- `prod-verify.sh router-models`: unit, cgroup, model name, boot setting,
+  smoke 7/7, the three gold hashes. The same battery sent through 15010:
+  the same three hashes (`evidence/ds41-probe/router-gold-models/`). An
+  alias request through the router is served under the model's own name
+  (eight tokens with thinking on all go to reasoning, finish `length`;
+  with `reasoning_effort` none: `pong`).
+- The path grompy polls, the observatory's prefix for this pair and
+  `/models`: 200 with the enriched list.
+- Router log since the restart: no error or warning.
+- A review of the diff then closed two robustness gaps (the kept answers
+  are serialised under the lock; a list body that is not an object): the
+  self-test passed 39/39 with either default again, and the router was
+  restarted at 09:45:46 with nothing in flight (idle 204 s).
+  `prod-verify.sh router-models-final`: PASS; router log clean.
+
+### State at 09:50
+- The models as before: DeepSeek in residence on 15005, default ds41, Qwen's
+  unit inactive. The router runs the working tree (pid changed twice,
+  restarts 0), state file 219 bytes.
+- Qwen's entry fills itself the first time Qwen is in residence with this
+  router, and is kept from then on. A unit whose context drop-in changes
+  while its model is away keeps the old answer until the model is next in
+  residence.
+- grompy needs an endpoint sync to take the fields; its discovery already
+  reads `context_length` and `architecture.input_modalities`.
+- Rollback: `git checkout 4d9e0e2 -- scripts/pair-router.py
+  scripts/pair-router.service`, install the unit, `systemctl daemon-reload`,
+  `systemctl restart pair-router`; `/var/lib/pair-router` can then go.

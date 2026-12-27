@@ -3,11 +3,14 @@
 
 It answers /ready, /health, /v1/models, /v1/chat/completions and
 /v1/messages, streams chat completions as SSE when asked, and echoes its
-model name in every reply. With --preview-bug it imitates the DeepSeek pair
+model name in every reply. /v1/models has gufo's shape: with --context the
+entry carries the context length and the input modalities (text, and image
+with --vision). With --preview-bug it imitates the DeepSeek pair
 before the fix: a sampled plain-softmax request whose answer is not a near
 certainty fails with HTTP 500 "first-token preview disagrees with decoding".
 
-Usage: fake_llm.py --port N --name MODEL [--preview-bug] [--startup-s N]
+Usage: fake_llm.py --port N --name MODEL [--context N] [--vision]
+                    [--preview-bug] [--startup-s N]
                    [--ready-file FILE] [--slow-stream N]
 """
 import argparse
@@ -53,8 +56,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/ready", "/health"):
             return self.send(200, {"status": "ready", "model": STATE["name"]})
         if self.path == "/v1/models":
-            return self.send(200, {"object": "list", "data": [
-                {"id": STATE["name"], "object": "model", "owned_by": "gufo"}]})
+            entry = {"id": STATE["name"], "object": "model", "created": STATE["created"],
+                     "owned_by": "gufo"}
+            if STATE["context"]:
+                entry["context_length"] = STATE["context"]
+                entry["architecture"] = {"input_modalities": ["text"] + (
+                    ["image"] if STATE["vision"] else [])}
+            return self.send(200, {"object": "list", "data": [entry]})
         self.send(404, {"error": "not found"})
 
     do_HEAD = do_GET
@@ -131,12 +139,19 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--name", required=True)
+    parser.add_argument("--context", type=int, default=0,
+                        help="report this context length in /v1/models (0: none)")
+    parser.add_argument("--vision", action="store_true",
+                        help="report the image modality in /v1/models")
     parser.add_argument("--preview-bug", action="store_true")
     parser.add_argument("--startup-s", type=float, default=0)
     parser.add_argument("--slow-stream", type=float, default=0)
     parser.add_argument("--ready-file")
     args = parser.parse_args()
     STATE["name"] = args.name
+    STATE["context"] = args.context
+    STATE["vision"] = args.vision
+    STATE["created"] = int(time.time())
     STATE["preview_bug"] = args.preview_bug
     STATE["slow_stream"] = args.slow_stream
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)

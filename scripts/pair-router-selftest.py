@@ -8,7 +8,9 @@ the real command, tells the router what holds (FAKE_NO_NOTIFY=1 leaves that
 out). The scenarios cover plain forwarding, the swap on request, requests
 that arrive during a swap, streaming, drain, the idle and max-residency
 returns, a failed swap, chunked uploads with 100-continue, a swap made
-outside the router, and the router's own routes.
+outside the router, and the router's own routes: the model list with what
+each server reports for itself (kept across a swap and a restart of the
+router) and one model by name.
 
 Usage: pair-router-selftest.py [--port N] [--default qwen|ds41] [--keep]
   --port N       the router's port for the test (default 18990); the fakes
@@ -22,6 +24,7 @@ import argparse
 import http.client
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -35,6 +38,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROUTER = os.path.join(HERE, "pair-router.py")
 FAKE = os.path.join(HERE, "fake-text-server.py")
 MODELS = {"qwen": "fake-qwen", "ds41": "fake-ds41"}
+# What each fake reports for itself in /v1/models; the values need only differ.
+CONTEXT = {"qwen": 4096, "ds41": 8192}
+VISION = {"qwen": False, "ds41": True}
+MODALITIES = {key: ["text"] + (["image"] if VISION[key] else []) for key in MODELS}
+ALIASES = {"qwen": "qwen", "ds41": "deepseek"}    # one alias of each model
 
 
 # ---- the stand-in for pair-residency.sh -----------------------------------
@@ -56,7 +64,9 @@ def fake_swap(target):
     port = int(os.environ["FAKE_QWEN_PORT" if target == "qwen" else "FAKE_DS41_PORT"])
     startup = 0.8 if target == os.environ.get("FAKE_DEFAULT", "qwen") else 1.5
     child = subprocess.Popen([sys.executable, FAKE, "--port", str(port),
-                              "--name", MODELS[target], "--startup-s", str(startup)],
+                              "--name", MODELS[target], "--startup-s", str(startup),
+                              "--context", str(CONTEXT[target]),
+                              *(["--vision"] if VISION[target] else [])],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     json.dump(dict(control, pid=child.pid), open(os.environ["FAKE_CONTROL"], "w"))
     deadline = time.monotonic() + 30
@@ -210,6 +220,7 @@ def main() -> int:
             print(f"port {port} is in use; pass another --port")
             return 2
     control = os.path.join("/tmp", f"pair-router-selftest-{os.getpid()}.json")
+    state_dir = f"/tmp/pair-router-selftest-{os.getpid()}.state"
     json.dump({"pid": None, "fail": None}, open(control, "w"))
 
     def router_env(**policy):
@@ -223,6 +234,7 @@ def main() -> int:
             "PAIR_ROUTER_DRAIN_S": "8", "PAIR_ROUTER_HOLD_S": "60",
             "PAIR_ROUTER_SWAP_TIMEOUT_S": "60", "PAIR_ROUTER_RETRY_AFTER_S": "7",
             "PAIR_ROUTER_POLL_S": "0.5", "PAIR_ROUTER_CLIENT_TIMEOUT_S": "30",
+            "PAIR_ROUTER_STATE_DIR": state_dir, "PAIR_ROUTER_DESCRIBE_EVERY_S": "1",
             "FAKE_CONTROL": control, "FAKE_QWEN_PORT": str(qwen_port),
             "FAKE_DS41_PORT": str(ds41_port), "FAKE_ROUTER_PORT": str(router_port),
             "PAIR_ROUTER_DEFAULT": args.default, "FAKE_DEFAULT": args.default,
@@ -233,7 +245,7 @@ def main() -> int:
 
     DEF = args.default
     OTH = "ds41" if DEF == "qwen" else "qwen"
-    ALIAS_OTH = {"qwen": "qwen", "ds41": "deepseek"}[OTH]   # an alias of the other model
+    ALIAS_OTH = ALIASES[OTH]    # an alias of the other model
     processes, log = [], open(f"/tmp/pair-router-selftest-{os.getpid()}.log", "w")
     failed = 0
 
@@ -273,11 +285,69 @@ def main() -> int:
         router = start([sys.executable, ROUTER], router_env(), "router")
         time.sleep(1.0)
         R = router_port
+        PORT = {"qwen": qwen_port, "ds41": ds41_port}
+
+        def entry_of(model_id):
+            """The model's entry in the router's list, or {}."""
+            return next((m for m in get(R, "/v1/models")[1].get("data", [])
+                         if m["id"] == model_id), {})
+
+        def described(entry, key):
+            """The entry carries what the fake `key` reports for itself."""
+            return (entry.get("context_length"),
+                    entry.get("architecture", {}).get("input_modalities")) == (
+                CONTEXT[key], MODALITIES[key])
+
+        def kept_answers():
+            """What the router wrote under its state directory."""
+            try:
+                with open(os.path.join(state_dir, "models.json")) as handle:
+                    return json.load(handle)
+            except (OSError, ValueError):
+                return {}
+
+        # Nothing has asked for the list yet: the router hears the model in
+        # residence by itself, and keeps the answer on disk.
+        stored, deadline = {}, time.monotonic() + 8
+        while time.monotonic() < deadline:
+            stored = kept_answers()
+            if stored.get(DEF, {}).get("fields", {}).get("id") == MODELS[DEF]:
+                break
+            time.sleep(0.2)
+        check("a model in residence is heard from without a client asking",
+              stored.get(DEF, {}).get("fields", {}).get("context_length") == CONTEXT[DEF],
+              f"{sorted(stored)}")
 
         code, models, _, _ = get(R, "/v1/models")
         states = {m["id"]: m["x_gufo_pair"].get("state") for m in models.get("data", [])}
         check("models route", code == 200 and states.get(MODELS[DEF]) == "resident"
               and states.get(MODELS[OTH]) == "unloaded", f"{code} {states}")
+
+        live, alias, away = entry_of(MODELS[DEF]), entry_of(ALIASES[DEF]), entry_of(MODELS[OTH])
+        check("the model in residence carries what its server reports for it",
+              described(live, DEF)
+              and live.get("x_gufo_pair") == {"state": "resident", "port": PORT[DEF]}, f"{live}")
+        check("an alias carries its model's fields",
+              described(alias, DEF)
+              and alias.get("x_gufo_pair") == {"alias_of": MODELS[DEF]}, f"{alias}")
+        check("a model whose server was never heard from has no capability",
+              "context_length" not in away and "architecture" not in away
+              and away.get("x_gufo_pair") == {"state": "unloaded", "port": PORT[OTH]}, f"{away}")
+        code, one, _, _ = get(R, f"/v1/models/{MODELS[DEF]}")
+        check("GET /v1/models/{id} is the list's entry", code == 200 and one == live, str(code))
+        code, one, _, _ = get(R, f"/v1/models/{ALIASES[DEF]}")
+        check("GET /v1/models/{alias} likewise", code == 200 and one == alias, str(code))
+        code, one, _, _ = get(R, f"/v1/models/{MODELS[DEF].upper()}")
+        check("a name matches as a request's model would", code == 200 and one == live, str(code))
+        code, one, _, _ = get(R, f"/v1/models/{MODELS[OTH]}")
+        snap = status(R)
+        check("the model that is away is retrieved without a swap",
+              code == 200 and one == away and snap["resident"] == DEF and snap["history"] == [],
+              f"{code} resident={snap['resident']}")
+        code, raw, _, _ = get(R, "/v1/models/no-such-model")
+        body = json.loads(raw)
+        check("an unknown model is 404 model_not_found", code == 404
+              and body.get("error", {}).get("code") == "model_not_found", f"{code} {str(body)[:80]}")
 
         code, body, _, secs = post(R, "/v1/chat/completions", chat(MODELS[DEF]))
         check("forward to the model in residence", code == 200 and MODELS[DEF] in
@@ -290,6 +360,15 @@ def main() -> int:
         snap = status(R)
         check("state after the swap", snap["resident"] == OTH and snap["counts"]["held"] == 1
               and snap["history"][-1]["ok"], f"resident={snap['resident']} held={snap['counts']['held']}")
+
+        came, went = entry_of(MODELS[OTH]), entry_of(MODELS[DEF])
+        check("after a swap the model that came in is described by its server",
+              described(came, OTH)
+              and came.get("x_gufo_pair") == {"state": "resident", "port": PORT[OTH]}, f"{came}")
+        kept = went.get("x_gufo_pair", {})
+        check("and the one that went away keeps its last answer, dated",
+              described(went, DEF) and set(kept) == {"state", "port", "reported_at"}
+              and kept["state"] == "unloaded" and isinstance(kept["reported_at"], int), f"{went}")
 
         code, body, _, _ = post(R, "/v1/chat/completions", chat())
         check("a request without a model goes to the model in residence", code == 200
@@ -424,6 +503,13 @@ def main() -> int:
         swap_now(DEF)
         router = start([sys.executable, ROUTER], router_env(IDLE_S=600, MAX_RESIDENCY_S=4), "router")
         time.sleep(1.0)
+        kept = entry_of(MODELS[OTH])
+        check("a restart of the router keeps the answer for the model that is away",
+              described(kept, OTH) and kept.get("x_gufo_pair", {}).get("state") == "unloaded"
+              and isinstance(kept.get("x_gufo_pair", {}).get("reported_at"), int), f"{kept}")
+        stored = kept_answers()
+        check("the answers are kept in models.json", sorted(stored) == sorted(MODELS) and all(
+            stored[key]["fields"].get("id") == MODELS[key] for key in stored), f"{sorted(stored)}")
         code, _, _, _ = post(R, "/v1/chat/completions", chat(MODELS[OTH]))
         stop = time.monotonic() + 7
         served = 0
@@ -440,6 +526,7 @@ def main() -> int:
             print(f"router and fakes left running; log {log.name}")
         else:
             stop_all()
+            shutil.rmtree(state_dir, ignore_errors=True)
         log.close()
         if failed and not args.keep:
             print(f"router log kept: {log.name}")

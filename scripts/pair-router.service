@@ -26,6 +26,9 @@ Environment=PAIR_ROUTER_UPSTREAM_TIMEOUT_S=7200
 Environment=PAIR_ROUTER_CLIENT_TIMEOUT_S=7200
 # The swap command runs systemctl, ssh and curl as root.
 Environment=HOME=/root
+# What each model's server reported for it is kept here (models.json), so a
+# restart of the router leaves the model that is away described.
+StateDirectory=pair-router
 Restart=always
 RestartSec=5
 

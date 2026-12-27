@@ -26,13 +26,18 @@ here starts a model on its own: a unit that fails is left to its guardian and
 to the swap command's fallback.
 
 Routes the router answers itself: GET /v1/models (both models, with the one
-in residence marked), GET /pair/status (its state) and, from this host only,
-POST /pair/rediscover (look again at what answers /ready; the swap command
-calls it when it ends, so a swap made outside the router does not leave it
-with a stale idea). A request that named no model is sent once more, without
-a failure, when the model it was sent to does not answer and another one is
-in residence. WebSocket upgrades are refused with 501; the model's own port
-serves them.
+in residence marked, each with the fields its own server reports for it,
+context_length and architecture among them: asked of the model in residence
+and, for the model that is away, from its last answer, with
+x_gufo_pair.reported_at as when; a model whose server was never heard from
+has none. An alias carries its model's fields), GET /v1/models/{id} (one of
+them by name or alias, without loading it), GET /pair/status (its state) and,
+from this host only, POST /pair/rediscover (look again at what answers /ready;
+the swap command calls it when it ends, so a swap made outside the router does
+not leave it with a stale idea). A request that named no model is sent once
+more, without a failure, when the model it was sent to does not answer and
+another one is in residence. WebSocket upgrades are refused with 501; the
+model's own port serves them.
 
 Usage: pair-router.py [--port N] [--check]
   Environment, with defaults:
@@ -47,6 +52,9 @@ Usage: pair-router.py [--port N] [--check]
   PAIR_ROUTER_SWAP_TIMEOUT_S=900   PAIR_ROUTER_RETRY_AFTER_S=120
   PAIR_ROUTER_CLIENT_TIMEOUT_S=900 PAIR_ROUTER_UPSTREAM_TIMEOUT_S=900
   PAIR_ROUTER_MAX_BODY_BYTES=134217728
+  PAIR_ROUTER_STATE_DIR=/var/lib/pair-router   keeps the models' answers
+                                     (models.json) across restarts
+  PAIR_ROUTER_DESCRIBE_TIMEOUT_S=2   PAIR_ROUTER_DESCRIBE_EVERY_S=60
 Python standard library only.
 """
 import argparse
@@ -59,8 +67,10 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.parse
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -123,6 +133,9 @@ class Config:
         self.client_timeout_s = number("PAIR_ROUTER_CLIENT_TIMEOUT_S", 900)
         self.upstream_timeout_s = number("PAIR_ROUTER_UPSTREAM_TIMEOUT_S", 900)
         self.max_body_bytes = int(number("PAIR_ROUTER_MAX_BODY_BYTES", 134217728))
+        self.state_dir = text("PAIR_ROUTER_STATE_DIR", "/var/lib/pair-router")
+        self.describe_timeout_s = number("PAIR_ROUTER_DESCRIBE_TIMEOUT_S", 2)
+        self.describe_every_s = number("PAIR_ROUTER_DESCRIBE_EVERY_S", 60)
         self.poll_s = number("PAIR_ROUTER_POLL_S", 2)
         self.grace_s = 2.0     # after a swap: too short for the next swap away
 
@@ -377,6 +390,126 @@ class Residency:
             }
 
 
+class Catalog:
+    """What each model's own server reports for itself in /v1/models.
+
+    A server describes only the model it holds, so the model in residence is
+    asked for its entry, and the answer is kept for while it is away: here,
+    and in models.json under PAIR_ROUTER_STATE_DIR when that can be written,
+    so a restart of the router does not empty the entry of the model that is
+    not in residence. Nothing is filled in by hand: a model whose server was
+    never heard from lists its name only.
+    """
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.path = os.path.join(cfg.state_dir, "models.json")
+        self.lock = threading.Lock()
+        self.seen = {}       # key -> {"fields": its server's entry, "at": when}
+        self.saved = {}      # key -> the `at` last written out
+        self.warned = False
+
+    def load(self):
+        """Take the answers an earlier run of this router kept."""
+        try:
+            with open(self.path) as handle:
+                kept = json.load(handle)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as error:
+            LOG.warning("%s cannot be read (%s); starting without it", self.path, error)
+            return
+        for key, record in kept.items() if isinstance(kept, dict) else ():
+            fields = record.get("fields") if isinstance(record, dict) else None
+            if key in self.cfg.targets and isinstance(fields, dict) \
+                    and fields.get("id") == self.cfg.targets[key].model \
+                    and isinstance(record.get("at"), int):
+                self.seen[key] = {"fields": fields, "at": record["at"]}
+                self.saved[key] = record["at"]
+
+    def save(self):
+        """Keep the answers for a restart of this router. A directory that
+        cannot be written costs that, not the route."""
+        try:
+            os.makedirs(self.cfg.state_dir, exist_ok=True)
+            with self.lock:
+                kept = json.dumps(self.seen)
+            fd, temporary = tempfile.mkstemp(dir=self.cfg.state_dir, prefix=".models-")
+            try:
+                with os.fdopen(fd, "w") as out:
+                    out.write(kept)
+                os.replace(temporary, self.path)
+            finally:
+                if os.path.exists(temporary):    # left by a failed write or move
+                    os.unlink(temporary)
+        except OSError as error:
+            if not self.warned:
+                LOG.warning("the models' answers cannot be kept in %s: %s", self.path, error)
+                self.warned = True
+
+    def ask(self, target):
+        """The entry target's server lists for target.model, or None."""
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", target.port,
+                                              timeout=self.cfg.describe_timeout_s)
+            conn.request("GET", "/v1/models")
+            response = conn.getresponse()
+            body = response.read(1 << 20)
+            conn.close()
+            if response.status != 200:
+                return None
+            document = json.loads(body)
+            entries = document.get("data") if isinstance(document, dict) else None
+            return next((entry for entry in entries or []
+                          if isinstance(entry, dict) and entry.get("id") == target.model),
+                         None)
+        except (OSError, ValueError, http.client.HTTPException):
+            return None
+
+    def describe(self, key, target, ask):
+        """(fields, at, fresh): what target's server reports for itself, and
+        when; fresh when it answered now. Asked when `ask`; without an answer,
+        from the last one. (None, None, False) when it was never heard from.
+        Asking reads the model's list: it neither uses nor swaps the model."""
+        answer = self.ask(target) if ask else None
+        with self.lock:
+            if answer is not None:
+                at = int(time.time())
+                before = self.seen.get(key)
+                changed = before is None or before["fields"] != answer
+                self.seen[key] = {"fields": answer, "at": at}
+                # Written out when the answer is new, and again once a minute
+                # behind it, so that the kept time stays close to the truth.
+                write = changed or at - self.saved.get(key, at) >= 60
+                if write:
+                    self.saved[key] = at
+            else:
+                write = changed = False
+            record = self.seen.get(key)
+        if changed:
+            LOG.info("%s reports for itself: %s", target.model,
+                     json.dumps(answer, sort_keys=True))
+        if write:
+            self.save()
+        if answer is not None:
+            return answer, at, True
+        return (record["fields"], record["at"], False) if record else (None, None, False)
+
+    def refresh(self, state):
+        """Ask the model in residence for its entry now and then, so that a
+        model is heard from without a client asking and its kept answer does
+        not age."""
+        while True:
+            time.sleep(self.cfg.poll_s)
+            with state.cond:
+                resident, loading = state.resident, state.swap_owner
+            with self.lock:
+                heard = self.seen.get(resident, {}).get("at") if resident else None
+            if resident is not None and loading is None \
+                    and (heard is None or time.time() - heard >= self.cfg.describe_every_s):
+                self.describe(resident, self.cfg.targets[resident], ask=True)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "pair-router/1.0"
@@ -464,20 +597,48 @@ class Handler(BaseHTTPRequestHandler):
                 return key, body
         return None, body
 
-    def send_models(self):
-        state, cfg = self.server.state, self.server.cfg
+    def model_entries(self):
+        """The models the pair can hold and their aliases: each with its own
+        server's fields (Catalog) and x_gufo_pair. The model in residence is
+        asked now unless a swap is on; the other comes from its last answer."""
+        state, cfg, catalog = self.server.state, self.server.cfg, self.server.catalog
         with state.cond:
             resident, loading = state.resident, state.swap_owner
-        data, created = [], int(time.time())
+        data = []
         for key, target in cfg.targets.items():
+            fields, at, fresh = catalog.describe(key, target,
+                                                 ask=key == resident and loading is None)
+            fields = {name: value for name, value in (fields or {}).items()
+                      if name != "x_gufo_pair"}
             where = "resident" if key == resident else "loading" if key == loading else "unloaded"
-            data.append({"id": target.model, "object": "model", "created": created,
-                         "owned_by": "gufo",
-                         "x_gufo_pair": {"state": where, "port": target.port}})
-            data += [{"id": alias, "object": "model", "created": created, "owned_by":
-                      "gufo", "x_gufo_pair": {"alias_of": target.model}}
-                     for alias in target.aliases if alias != target.model]
-        self.send_json(200, {"object": "list", "data": data})
+            reported = {} if fresh or not fields else {"reported_at": at}
+            data.append({"id": target.model, "object": "model", "created": int(time.time()),
+                         "owned_by": "gufo", **fields,
+                         "x_gufo_pair": {"state": where, "port": target.port, **reported}})
+            for alias in target.aliases:
+                if alias != target.model:
+                    data.append({"id": alias, "object": "model", "created": int(time.time()),
+                                 "owned_by": "gufo",
+                                 **{name: value for name, value in fields.items() if name != "id"},
+                                 "x_gufo_pair": {"alias_of": target.model, **reported}})
+        return data
+
+    def send_models(self):
+        self.send_json(200, {"object": "list", "data": self.model_entries()})
+
+    def send_model(self, name):
+        """GET /v1/models/{id}: one entry of the list, by name or alias, as
+        OpenAI's retrieve-model route. The list is built the same way, so the
+        two agree; nothing is loaded for it."""
+        name = urllib.parse.unquote(name)
+        data = self.model_entries()
+        found = next((entry for entry in data if entry["id"] == name), None) \
+            or next((entry for entry in data if entry["id"].lower() == name.lower()), None)
+        if found is None:
+            return self.send_json(404, {"error": {
+                "message": f"The model '{name}' does not exist", "type": "invalid_request_error",
+                "param": "model", "code": "model_not_found"}})
+        self.send_json(200, found)
 
     def process(self):
         cfg, state = self.server.cfg, self.server.state
@@ -497,6 +658,8 @@ class Handler(BaseHTTPRequestHandler):
         route = self.path.split("?", 1)[0]
         if self.command == "GET" and route == "/v1/models":
             return self.send_models()
+        if self.command == "GET" and route.startswith("/v1/models/"):
+            return self.send_model(route[len("/v1/models/"):])
         if self.command == "GET" and route == "/pair/status":
             return self.send_json(200, state.snapshot())
         if self.command == "POST" and route == "/pair/rediscover":
@@ -597,9 +760,10 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, cfg, state):
+    def __init__(self, address, cfg, state, catalog):
         self.cfg = cfg
         self.state = state
+        self.catalog = catalog
         super().__init__(address, Handler)
 
 
@@ -614,16 +778,20 @@ def main() -> int:
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%F %T")
     cfg = Config(port=args.port)
     state = Residency(cfg)
+    catalog = Catalog(cfg)
+    catalog.load()
     if args.check:
         print(json.dumps({"port": cfg.port, "bind": cfg.bind,
                           "targets": {key: {"model": t.model, "port": t.port,
-                                            "aliases": t.aliases, "ready": state.probe(key)}
+                                            "aliases": t.aliases, "ready": state.probe(key),
+                                            "reported_at": catalog.seen.get(key, {}).get("at")}
                                       for key, t in cfg.targets.items()},
                           "policy": cfg.policy()}, indent=1))
         return 0
     state.discover()
     threading.Thread(target=state.housekeeping, daemon=True).start()
-    server = Server((cfg.bind, cfg.port), cfg, state)
+    threading.Thread(target=catalog.refresh, args=(state,), daemon=True).start()
+    server = Server((cfg.bind, cfg.port), cfg, state, catalog)
 
     def stop(*_):
         threading.Thread(target=server.shutdown, daemon=True).start()
